@@ -22,10 +22,16 @@ adds a regular, non-executable file matching one of these record ID formats:
 - `graph/code/COD-<slug>.md`
 
 These PRs run full-tree `validate` with the same implementer context lookup as the merge queue. Graph additions
-also run the `graph seed` tests against the live records. All other PRs (including edits, renames, evidence files
-or an unavailable diff) and pushes run `check-unit`, `check-e2e` (aggregated into `check`) and `infra`. On `pull_request`,
-`check-e2e` builds the fixture site once (`scripts/e2e-build.sh`) rather than rendering every live repository record;
-pushes to `main` and `build/**`, `queue-build` and `site.yml` still build the full live tree.
+also run the `graph seed` tests against the live records. PRs and merge groups that only add or update regular
+`tasks/TASK-<number>.md` proposal files (optionally alongside record additions) emit `tasks=true` (keeping `records=true`
+strictly aligned with ADR 5098's merge-train scope) and fast-track through `validate` plus the `seed` and
+`baseline-r1`/`r3`/`r4` suites without triggering full platform site builds. All other PRs (including record edits,
+renames, evidence files on PRs, or an unavailable diff) and pushes run `check-unit`, `check-e2e` (aggregated into `check`)
+and `infra` (using sparse `infra/` checkout and shared OpenTofu provider caching). On `pull_request` and `push` to `main`,
+`check-e2e` uses pre-installed system Chrome when present and builds the fixture site once (`scripts/e2e-build.sh`);
+`queue-build` runs a stratified live-corpus verification build (`SITE_SAMPLE_ROUTES=1`) and `site.yml` renders and
+publishes the full sharded static tree on `main`. Setting the optional repository variable `CI_PLATFORM_RUNNER` upgrades
+`check-unit`, `check-e2e`, `queue-build`, `queue-test` and `site.yml#build` onto a dedicated Larger Runner label.
 
 Merge groups run `queue-build` and `queue-test`, then `ci-merge-group`, which succeeds only if both succeeded. They
 do not run `record-pr`, `check-unit`, `check-e2e`, `check` or `infra`.
