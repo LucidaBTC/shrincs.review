@@ -320,8 +320,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-    env:
-      TF_PLUGIN_CACHE_DIR: ${{ runner.temp }}/tf-plugin-cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -338,10 +336,13 @@ jobs:
         run: tofu fmt -check -recursive -diff infra
       - name: bootstrap init + validate
         run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
           mkdir -p "$TF_PLUGIN_CACHE_DIR"
           tofu -chdir=infra/bootstrap init -backend=false -input=false
           tofu -chdir=infra/bootstrap validate
       - name: envs/prod init + validate
         run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
           tofu -chdir=infra/envs/prod init -backend=false -input=false
           tofu -chdir=infra/envs/prod validate

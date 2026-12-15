@@ -107,8 +107,11 @@ describe("workflow files", () => {
     }
   });
 
-  it("never interpolate github.event.* into run: scripts", () => {
-    for (const [f, , job] of allJobs()) {
+  it("never interpolate github.event.* into run: scripts or runner.* into job-level env:", () => {
+    for (const [f, id, job] of allJobs()) {
+      if (job.env && typeof job.env === "object") {
+        expect(JSON.stringify(job.env), `${f}#${id} job.env`).not.toMatch(/\$\{\{[^}]*\brunner\./);
+      }
       for (const s of job.steps ?? []) if (typeof s.run === "string") expect(s.run, f).not.toMatch(/\$\{\{[^}]*github\.event/);
     }
     for (const [f, text] of raw) expect(text, f).not.toMatch(/\$\{\{[^}]*github\.(head_ref|event\.(pull_request|issue|comment|review|head_commit|discussion))/);
