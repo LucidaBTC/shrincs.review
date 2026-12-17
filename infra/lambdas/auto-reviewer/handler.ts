@@ -14,7 +14,7 @@ import {
   type AutoReviewJob, type AutoReviewOutput, type AutoReviewVote, type CitationExcerpt, type CitationRef,
 } from "@shrincs/checker";
 import { Cache, Duration, Effect, Result } from "effect";
-import { actualMicros, rejectedBeforeInference, worstCaseMicros, type ModelProvider, type ModelRequest } from "../orchestrator/providers.ts";
+import { actualMicros, rejectedBeforeInference, uncertainMicros, worstCaseMicros, type ModelProvider, type ModelRequest } from "../orchestrator/providers.ts";
 import type { Price } from "../orchestrator/policy.ts";
 
 export interface PanelMember {
@@ -121,7 +121,7 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
     const maxTokens = m.maxOutputTokens ?? deps.maxOutputTokens ?? defaultMaxTokens;
     const infer = Effect.fnUntraced(function* (attempt: 1 | 2) {
       const req: ModelRequest = { system: AUTO_REVIEW_SYSTEM, user: attempt === 1 ? user : user + RETRY_NOTE, maxTokens };
-      const worst = worstCaseMicros(req, price, deps.overheadTokens ?? 2000);
+      const worst = worstCaseMicros(req, price, deps.overheadTokens ?? 2000, provider);
       if (spent + inFlight + worst > job.budget_micros) {
         return yield* Effect.fail(`budget: call worst case ${worst} µUSD exceeds the item's remaining ${job.budget_micros - spent - inFlight} µUSD`);
       }
@@ -133,12 +133,14 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
           inFlight -= worst;
           const msg = `${String((e as Error).name ?? "Error")}: ${String((e as Error).message)}`.slice(0, 200);
           if (rejectedBeforeInference(e)) return `${MODEL_CALL_REJECTED}: ${msg}`;
-          spent += worst; // Unknown whether billed.
+          spent += uncertainMicros(e, price, worst);
           return `model call failed: ${msg}`;
         },
       });
       inFlight -= worst;
-      spent += res.usage ? actualMicros(res.usage, price) : worst;
+      const actual = Math.max(res.costMicros ?? 0, res.usage ? actualMicros(res.usage, price) : worst);
+      spent += actual;
+      if (provider.name === "session" && actual > worst) return yield* Effect.fail("session cost exceeded reservation");
       const parsed = parseAutoReviewOutput(res.text, job.kind, job.citations);
       if (!parsed.ok) log(JSON.stringify({ msg: "auto-review.invalid-output", job: job.job_id, model: provider.model, attempt, error: parsed.error, stop: res.stopReason }));
       return parsed;
@@ -168,14 +170,14 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
       const opening = panel.slice(0, quorum);
       const firstRound = yield* Effect.all(opening.map((m) => Effect.result(reviewOne(m, user))), { concurrency: "unbounded" });
       opening.forEach((m, i) => record(m, firstRound[i]!));
-      let merged = votes.length === quorum && panelUnanimous(votes) ? mergePanelVotes(votes, quorum) : null;
+      let merged = votes.length === quorum && panelUnanimous(votes) ? mergePanelVotes(votes, quorum, job.citations) : null;
       for (const m of panel.slice(quorum)) {
         if (merged?.ok) break;
         record(m, yield* Effect.result(reviewOne(m, user)));
-        const attempt = mergePanelVotes(votes, quorum);
+        const attempt = mergePanelVotes(votes, quorum, job.citations);
         if (attempt.ok) merged = attempt;
       }
-      merged ??= mergePanelVotes(votes, quorum);
+      merged ??= mergePanelVotes(votes, quorum, job.citations);
       log(JSON.stringify({
         msg: "auto-review.panel", job: job.job_id, object: job.object,
         votes: votes.map((v) => ({ model: v.model, verdict: v.output.verdict, severity: v.output.severity, duplicate_of: v.output.duplicate_of, confidence: v.output.confidence })),
@@ -194,7 +196,10 @@ export async function handle(job: AutoReviewJob, deps: AutoReviewerDeps): Promis
       citations: output.citations.map((c) => {
         const match = excerpts.find((e) => e.pin === c.pin && e.path === c.path && (e.lines ?? "") === (c.lines ?? ""))
           ?? excerpts.find((e) => e.pin === c.pin && e.path === c.path);
-        return match?.found === false ? { ...c, check: "not-found" as const } : c;
+        if (match?.found !== false) return c;
+        const missing = { ...c, check: "not-found" as const };
+        delete missing.panel_counts;
+        return missing;
       }),
     };
     return { ok: true, result, input_citations: job.citations, attempts: calls };

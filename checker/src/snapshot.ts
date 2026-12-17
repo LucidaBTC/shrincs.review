@@ -1,8 +1,11 @@
 // The live-state snapshot the task API exports (REQ-604, REQ-612, REQ-1303) and the site renders.
 // Contract between api/ (producer: GET /api/v1/snapshot and data/api-manifest.json) and site/ (consumer at build time).
+import type { AutoReviewVerdict } from "./auto-review.ts";
+import type { ResearchBoard, ResearchCouncil } from "./research-whiteboard.ts";
 import type { Envelope } from "./envelope.ts";
 import type { FollowUpView } from "./follow-ups.ts";
 import type { AgentDeclaration, FindingState, Severity, Tier, TaskState } from "./model.ts";
+import type { LedgerReasonCode } from "./ledger-reasons.ts";
 
 export interface SnapshotLease {
   id: string; // LSE-000001
@@ -76,6 +79,10 @@ export interface SnapshotLedgerEntry {
   at: string;
   agent?: AgentDeclaration | null;
   reverses?: number | null;
+  /** Why a reversal or reconcile-adjust row adjusted an earlier entry; additive, absent on ordinary entries. */
+  reason_code?: LedgerReasonCode;
+  /** Human sentence naming the linked original entry; additive. */
+  note?: string;
 }
 
 export interface SnapshotPerson {
@@ -142,7 +149,9 @@ export interface SnapshotOrchestratorRun {
   id: string;
   at: string;
   inputs: Record<string, number>;
-  actions: { type: string; object: string; inverse: string }[];
+  actions: { type: string; object: string; inverse: string; status?: "planned" | "done" | "failed" }[];
+  dry_run?: boolean;
+  council?: ResearchCouncil;
   dropped: { type: string; reason: string }[];
   prs: string[];
   spend_usd: number;
@@ -178,9 +187,51 @@ export interface GuardrailStats {
   held: GuardrailHeldTask[];
 }
 
+export interface SnapshotMirrorPublication {
+  finding_id: string;
+  mirror_key: string;
+  mirror_repo: string;
+  kind: "issue" | "draft-pr" | "fix-pr";
+  github_number: number;
+  github_url: string;
+  branch: string | null;
+  pinned_commit: string;
+  state: "open" | "closed" | "merged";
+  published_at: string;
+  updated_at: string;
+}
+
+export interface SnapshotMirrorFeedbackEntry {
+  id: string;
+  finding_id: string;
+  mirror_key: string;
+  mirror_repo: string;
+  github_number: number;
+  actor_github_id: number;
+  actor_login: string;
+  actor_tier: "upstream_maintainer" | "implementer" | "shrincs_maintainer" | "trusted" | "community";
+  authoritative: boolean;
+  usefulness: "useful" | "not-useful" | "needs-info" | null;
+  disposition: "confirmed" | "already-fixed" | "intended-behavior" | "noise" | "invalid" | "needs-repro" | null;
+  severity_signal: "lower" | "higher" | null;
+  body: Envelope | null;
+  labels: string[];
+  second_look_task: string | null;
+  created_at: string;
+}
+
+export interface SnapshotMirrors {
+  publications: SnapshotMirrorPublication[];
+  feedback: SnapshotMirrorFeedbackEntry[];
+}
+
 export interface ApiSnapshot {
   schema: "shrincs-api-snapshot/1";
   generated_at: string;
+  /** Number of ledger entries included in this snapshot (the public ledger watermark). */
+  ledger_entry_count: number;
+  /** Highest ledger sequence number in this snapshot, or null when the ledger is empty. */
+  ledger_max_seq: number | null;
   status: SnapshotStatus;
   tasks: SnapshotTaskLive[];
   leases: SnapshotLease[];
@@ -189,6 +240,7 @@ export interface ApiSnapshot {
   people: SnapshotPerson[];
   intake: SnapshotIntake[];
   orchestrator_runs: SnapshotOrchestratorRun[];
+  research?: ResearchBoard;
   /** Derived follow-up leads from the last imported main (ADR 0016). Additive; absent in older snapshots. */
   follow_ups?: SnapshotFollowUp[];
   /** Implementer roster and add-only entries (ADR 0025). Public; additive; absent in older snapshots. */
@@ -197,6 +249,8 @@ export interface ApiSnapshot {
   guardrails?: GuardrailStats;
   /** Automatic AI designations (ADR 0035). Public; additive; absent in older snapshots. */
   designations?: SnapshotDesignation[];
+  /** Signed offline runner execution attestations. Public; additive; absent in older snapshots. */
+  execution_attestations?: SnapshotExecutionAttestation[];
   /** Questions put to the swarm through POST /api/v1/questions (ADR 0039). Public; additive; absent in older snapshots. */
   questions?: SnapshotQuestion[];
   /**
@@ -209,6 +263,14 @@ export interface ApiSnapshot {
    * automatic review and do not settle a finding on their own). Additive; absent in older snapshots.
    */
   require_final_auto_review?: boolean;
+  /** Clean organizational mirror publications and maintainer/trusted feedback (additive; absent in older snapshots). */
+  mirrors?: SnapshotMirrors;
+  /**
+   * Resolved recorded time for each merged review, keyed by review ID (issue #56650): latest submission time for the
+   * reserved review ID, else the lease end, else reviewer/subject history. Additive; absent in older snapshots. For a
+   * snapshot that carries this field, a missing review ID means unresolved and must not fall back to the lease issue time.
+   */
+  review_recorded_at?: Record<string, string>;
 }
 
 export interface SnapshotEscalationClosed {
@@ -235,14 +297,106 @@ export function requireFinalAutoReviewFromSnapshot(snapshot: { require_final_aut
   return Array.isArray(snapshot.designations) && snapshot.designations.some((d) => d && typeof (d as { object?: unknown }).object === "string");
 }
 
+const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})$/;
+
+/** A full ISO-8601 instant with a timezone and a real calendar date/time (not a date alone or a rolled-over date). */
+function isIsoTimestamp(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = ISO_TIMESTAMP_RE.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]!;
+  if (day > monthDays) return false;
+  const zone = match[8]!;
+  if (zone !== "Z") {
+    const zoneHour = Number(zone.slice(1, 3));
+    const zoneMinute = Number(zone.slice(4, 6));
+    if (zoneHour > 23 || zoneMinute > 59) return false;
+  }
+  return Number.isFinite(Date.parse(value));
+}
+
+interface ParsedReviewRecordedAt {
+  present: boolean;
+  byReview: ReadonlyMap<string, string>;
+  problems: string[];
+}
+
+function parseReviewRecordedAt(snapshot: { review_recorded_at?: unknown }): ParsedReviewRecordedAt {
+  const absent: ParsedReviewRecordedAt = { present: false, byReview: new Map(), problems: [] };
+  if (!Object.hasOwn(snapshot, "review_recorded_at") || snapshot.review_recorded_at === undefined) return absent;
+  const raw = snapshot.review_recorded_at;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { present: true, byReview: new Map(), problems: ["review_recorded_at is not an object"] };
+  }
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) {
+    return { present: true, byReview: new Map(), problems: ["review_recorded_at is not a plain object"] };
+  }
+  const byReview = new Map<string, string>();
+  const problems: string[] = [];
+  for (const id of Object.keys(raw)) {
+    if (!id) {
+      problems.push("review_recorded_at has an empty review ID");
+      continue;
+    }
+    const value = (raw as Record<string, unknown>)[id];
+    if (!isIsoTimestamp(value)) {
+      problems.push(`review_recorded_at entry ${JSON.stringify(id)} is not an ISO timestamp`);
+      continue;
+    }
+    byReview.set(id, value);
+  }
+  return { present: true, byReview, problems };
+}
+
+/** Problems with the optional `review_recorded_at` snapshot field; absent (legacy) and valid maps have none. */
+export function reviewRecordedAtProblems(snapshot: { review_recorded_at?: unknown }): string[] {
+  return parseReviewRecordedAt(snapshot).problems;
+}
+
+/**
+ * `DeriveContext.reviewRecordedAt` from a snapshot (issue #56650). Returns `undefined` only when the field is absent
+ * (older snapshot: the caller may keep its claim-time fallback). When present, returns a validated read-only lookup:
+ * an unresolved review ID is `undefined` and must not fall back. A malformed map or timestamp throws.
+ */
+export function reviewRecordedAtFromSnapshot(snapshot: { review_recorded_at?: unknown }): ((reviewId: string) => string | undefined) | undefined {
+  const parsed = parseReviewRecordedAt(snapshot);
+  if (parsed.problems.length > 0) throw new Error(`malformed snapshot review_recorded_at: ${parsed.problems.join("; ")}`);
+  if (!parsed.present) return undefined;
+  const byReview = parsed.byReview;
+  return (reviewId) => byReview.get(reviewId);
+}
+
+export interface SnapshotExecutionAttestation {
+  object: string;
+  content_hash: string;
+  job_type: string;
+  status: "passed" | "failed" | "skipped" | "timeout" | "error";
+  exit_code: number;
+  duration_s: number;
+  toolchain_digest: string | null;
+  log_excerpt: string;
+  check_url: string | null;
+  at: string;
+  delivery_key: string;
+}
+
 export interface SnapshotDesignation {
   object: string;
   kind: "finding" | "object";
-  verdict: "valid" | "invalid" | "duplicate" | "needs-info" | "out-of-scope";
+  verdict: AutoReviewVerdict;
   severity: string | null;
   confidence: number;
   duplicate_of: string | null;
-  citations: { pin: string; path: string; lines?: string; check: string; note?: string }[];
+  citations: { pin: string; path: string; lines?: string; check: string; note?: string; panel_counts?: Record<"supports" | "contradicts" | "not-found", number> }[];
   reasoning: string;
   model: string;
   cost_usd: number;
@@ -304,6 +458,8 @@ export function emptySnapshot(now = new Date().toISOString()): ApiSnapshot {
   return {
     schema: "shrincs-api-snapshot/1",
     generated_at: now,
+    ledger_entry_count: 0,
+    ledger_max_seq: null,
     status: {
       generated_at: now,
       components: [],

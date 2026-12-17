@@ -1,8 +1,10 @@
-import { envelope, hasUnverifiedExecutionCaveat, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
+import { designationEffect, envelope, hasUnverifiedExecutionCaveat, mergePanelVotes, parseAutoReviewOutput, REASONING_MAX_WORDS, RETRY_NOTE, shortModelName, type AutoReviewJob } from "@shrincs/checker";
 import { describe, expect, it, vi } from "vitest";
 import { handle, MODEL_CALL_REJECTED, type PanelMember } from "../auto-reviewer/handler.ts";
 import { DEFAULT_PANEL, panelModels } from "../auto-reviewer/main.ts";
+import { fakeFetch, jsonResponse } from "../lib/fakes.ts";
 import type { ModelProvider } from "../orchestrator/providers.ts";
+import { SessionProvider } from "../orchestrator/session.ts";
 
 const job: AutoReviewJob = {
   job_id: "job", kind: "object", object: "obj", content_hash: "hash", record: envelope("record", "obj", null),
@@ -116,6 +118,32 @@ it.each([[400, 0, MODEL_CALL_REJECTED], [500, 10, "model call failed"]] as const
     expect(deps.provider.complete).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each([
+  [0.1, 10, 500, 100_000],
+  [0.001, 10, 500, 16_000],
+  [0.001, 16_000, 204, 16_003],
+] as const)("reports a failed session's charge once and discards the vote (%#)", async (cost, output, status, cost_micros) => {
+  const deps = setup();
+  const transport = fakeFetch((r) => {
+    if (r.url.pathname === "/api/session") return jsonResponse({ data: { ...JSON.parse(r.body), id: "ses_1" } });
+    if (r.url.pathname.endsWith("/generate")) return jsonResponse({ data: {
+      text: JSON.stringify({ ...valid, reasoning: "private result" }), cost,
+      tokens: { input: 1, output, reasoning: 3, cache: { read: 0, write: 0 } },
+    } });
+    if (r.url.pathname.endsWith("/interrupt")) return jsonResponse({ interrupted: false });
+    if (r.method === "DELETE") return new Response(status === 204 ? null : "private error", { status });
+  });
+  const provider = new SessionProvider(job.model, async () => "review:private-credential", transport, "review");
+  const result = await handle({ ...job, budget_micros: 30_000 }, { ...deps, provider });
+  expect(result).toMatchObject({ ok: false, cost_micros, error: "model call failed: Error: session execution failed" });
+  expect(result).not.toHaveProperty("result");
+  expect(deps.report).toHaveBeenCalledOnce();
+  expect(deps.report).toHaveBeenCalledWith(result);
+  expect(JSON.stringify([result, deps.log.mock.calls])).not.toContain("private");
+  expect(transport.requests.filter((r) => r.url.pathname.endsWith("/generate"))).toHaveLength(1);
+  expect(transport.requests.at(-1)?.method).toBe("DELETE");
+});
 
 describe("cheapest-first review panel", () => {
   const findingJob: AutoReviewJob = {
@@ -258,9 +286,9 @@ describe("cheapest-first review panel", () => {
     const m2 = member("global.xai.grok-4.7", {
       ...baseOut,
       citations: [
-        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
-        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "supports" },
-        { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L10-L20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L50-L60", check: "supports" },
+        { pin: "PIN-1", path: "b.ts", lines: "L5-L15", check: "supports" },
       ],
     });
     const ev = await handle(
@@ -272,9 +300,99 @@ describe("cheapest-first review panel", () => {
     // Range 50-60 had 1 contradicts vs 1 supports -> tie breaks conservatively to contradicts.
     expect((ev.result as { citations: { path: string; lines?: string; check: string }[] }).citations).toEqual([
       { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
-      { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts", panel_counts: { supports: 1, contradicts: 1, "not-found": 0 } },
       { pin: "PIN-1", path: "b.ts", lines: "5-15", check: "supports" },
     ]);
+  });
+
+  it("aligns voter line formats and consolidated ranges to the input citations before counting", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "10-20", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "50-60", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "L10-L20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L50-L60", check: "contradicts" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20, 50-60", check: "supports" },
+      ]),
+    ], 2, input);
+    // The consolidated range votes for both canonical input citations; the 50-60 contradiction/support tie stays conservative.
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "10-20", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "50-60", check: "contradicts" },
+      ] },
+    });
+    expect(merged.ok && parseAutoReviewOutput(JSON.stringify(merged.value), "finding", input).ok).toBe(true);
+  });
+
+  it("counts at most one vote per voter per input citation after expanding consolidated ranges", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "3-4", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2, 3-4", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "supports" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ]),
+    ], 2, input);
+    // Voter A's two supports for 1-2 collapse to one, so 1-2 ties and stays conservative (contradicts).
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ] },
+    });
+    expect(merged.ok && parseAutoReviewOutput(JSON.stringify(merged.value), "finding", input).ok).toBe(true);
+  });
+
+  it("keeps the most conservative check when one voter repeats an input citation with conflicting checks", () => {
+    const input = [
+      { pin: "PIN-1", path: "a.ts", lines: "1-2", repo: "org/repo", commit: "a".repeat(40) },
+      { pin: "PIN-1", path: "a.ts", lines: "3-4", repo: "org/repo", commit: "a".repeat(40) },
+    ];
+    type Vote = Parameters<typeof mergePanelVotes>[0][number];
+    const vote = (model: string, citations: Vote["output"]["citations"]): Vote => ({
+      model,
+      output: { ...baseOut, verdict: "valid", severity: "low", citations },
+    });
+    const merged = mergePanelVotes([
+      vote("global.amazon.ergo-1.0", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2, 3-4", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "L1-L2", check: "contradicts" },
+      ]),
+      vote("global.xai.grok-4.7", [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "supports" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ]),
+    ], 2, input);
+    expect(merged).toMatchObject({
+      ok: true,
+      value: { citations: [
+        { pin: "PIN-1", path: "a.ts", lines: "1-2", check: "contradicts" },
+        { pin: "PIN-1", path: "a.ts", lines: "3-4", check: "supports" },
+      ] },
+    });
   });
 
   it("scales default maxTokens with citation count when not explicitly overridden and propagates validation error", async () => {
@@ -305,5 +423,29 @@ describe("cheapest-first review panel", () => {
       { provider: { name: "bedrock", model: "test", complete }, price, maxOutputTokens: 10, fetchText: async () => "code", report: async () => {}, log: () => {} },
     );
     expect(ev).toMatchObject({ ok: false, error: "model output failed validation twice: citation PIN-1 a.ts not judged" });
+  });
+
+  it("accepts verdict: trivial on findings in panel consensus, rejects trivial on objects, and gates high/critical rejections as provisional", async () => {
+    const trivOut = { ...baseOut, verdict: "trivial", severity: null, reasoning: "Factually true comment nit with zero impact." };
+    expect(parseAutoReviewOutput(JSON.stringify(trivOut), "finding", findingJob.citations).ok).toBe(true);
+    expect(parseAutoReviewOutput(JSON.stringify({ ...trivOut, citations: [] }), "object", [])).toEqual({
+      ok: false,
+      error: "trivial verdict is only valid for findings",
+    });
+
+    const m1 = member("global.amazon.ergo-1.0", trivOut);
+    const m2 = member("global.xai.grok-4.7", { ...trivOut, confidence: 0.8 });
+    const m3 = member("global.moonshotai.kimi-k3.1", baseOut);
+    const ev = await handle(findingJob, { panel: [m1, m2, m3], fetchText: async () => "code", report: async () => {}, log: () => {} });
+    expect(m3.complete).not.toHaveBeenCalled();
+    expect(ev).toMatchObject({ ok: true, result: { verdict: "trivial", severity: null, confidence: 0.85 } });
+
+    // High/critical findings require maintainer confirmation for invalid, out-of-scope, and trivial as well as valid.
+    for (const v of ["valid", "invalid", "out-of-scope", "trivial"] as const) {
+      const sev = v === "valid" ? "high" : null;
+      expect(designationEffect("finding", sev, v, { claimedSeverity: "high" }), `${v} high`).toBe("provisional");
+      expect(designationEffect("finding", v === "valid" ? "critical" : null, v, { claimedSeverity: "critical" }), `${v} critical`).toBe("provisional");
+      expect(designationEffect("finding", v === "valid" ? "medium" : null, v, { claimedSeverity: "medium" }), `${v} medium`).toBe("decides");
+    }
   });
 });

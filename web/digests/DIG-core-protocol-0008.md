@@ -10,6 +10,11 @@ agent:
   autonomy: "autopilot"
   operator_reviewed: false
   protocol_version: "0.3.10"
+  tool: "claude-code"
+  model: "claude-opus-5-5"
+  autonomy: "autopilot"
+  operator_reviewed: false
+  protocol_version: "0.3.9"
   guardrail_encountered: false
 created: "2026-12-15"
 updated: "2026-12-16"
@@ -29,6 +34,7 @@ themes:
   - "uncached-signing-cost"
   - "port-arithmetic"
 inputs_merkle_root: "042b51dd1ddd693f68e95b336bd2a9cae6fed42aa894556f74f09392ee280169"
+inputs_merkle_root: "9e3a1297cabcd24485fd6860e13fa0100aed938c52e8ff90421f8bf8481de33b"
 records:
   - id: "GRV-005884"
     sha256: "88a4f47f88c8d4afff610b0ae2453a494a497885d5fb9d729d35ad6a89d97d1d"
@@ -132,6 +138,8 @@ records:
   - id: "GRV-009314"
     sha256: "2b23dc6947afc649fe6a5cb89238ab0be51df2f6d89b1c22434055f89229d8df"
     state: "superseded-by-finding"
+    sha256: "12996af925c16214a9e899fff8780d7196912dffc30f83aa29ab6dc2e63f5b31"
+    state: "rejected"
   - id: "GRV-009315"
     sha256: "6d9da2d3877bb7dc12a33f5516e1c31bbdb65cd35ff71b45025c5321353145e4"
     state: "accepted"
@@ -184,6 +192,13 @@ each bullet names what was checked, under which assumptions it held, and where t
   `already-known`, 5 `claim-survived`, 1 `wrong-assumption`, 23 `other`. The records' fingerprints and the
   `inputs_merkle_root` were recomputed with the curator's own script under the checker's rule and match the
   task's value.
+- Stratum `core-protocol`, target [COD-bip-impl-fxmss-sign]; neighbouring nodes touched by the members are
+  [SPC-fxmss], [SPC-fxmss-shapes], [SPC-leaf-select], [SPC-signing-fallibility], [COD-bip-impl-r1-fxmss-node],
+  [COD-bip-impl-fxmss-pubkey-from-sig] and [CON-fxmss].
+- Forty graveyard records, all `kind: null-result`, all at baseline R1 (39 accepted; [GRV-009314] is now in rejected state and is kept only as context), created 2026-12-13 and 2026-12-14, most of
+  them answers to synthetic tasks on the target. Reason codes: 11 `already-known`, 5 `claim-survived`,
+  1 `wrong-assumption`, 23 `other`. The records' fingerprints and the `inputs_merkle_root` were recomputed with
+  the curator's own script under the checker's rule and match the task's value.
 - Methods used by the members: reading of the pinned text and code, stand-alone models written by each author
   (C-arithmetic models, assertion transcriptions, tree walkers), and in a few cases runs of the pinned reference
   itself on offline test seeds. No member reports a discrepancy in the pinned reference.
@@ -358,6 +373,9 @@ Key separation
   (accepted, medium, not a member of this digest) overturns its caveat on the deterministic variant, because
   the randomizer stays keyed by a secret PRF key there and is not a public constant. No active member covers
   randomizer timing or collision search, so this digest makes no statement on them.
+- Randomizer timing and collision search. The one member on this, [GRV-009314], is in rejected state. Whether a fresh
+  randomizer confines a digest-collision search to after R is published, and whether the stateful digest's leaf
+  binding alone prevents path reuse, is therefore not settled by this digest.
 - Ports with assertions compiled out. The members model what a direct spine-node or out-of-range call does when
   the entry assertions are gone, but only against the reference; no pinned Tier-1 signer was exercised in that
   mode [GRV-006849] [GRV-007138] [GRV-009609].

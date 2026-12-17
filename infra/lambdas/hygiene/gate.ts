@@ -13,9 +13,9 @@ import type { Policy } from "../../../checker/src/policy.ts";
 import type { TaskKind, Tier } from "../../../checker/src/model.ts";
 
 export type ReasonCode =
-  | "ok" | "no-form" | "tier-t0" | "no-lease" | "limit-open-prs" | "lease-unverified" | "schema" | "naming" | "trailers"
-  | "paths" | "file-size" | "notification-lint" | "approval-required" | "platform-approval-required" | "superseded"
-  | "id-not-reserved" | "orchestrator-identity" | "queue-head-changed";
+  | "ok" | "no-form" | "tier-t0" | "no-lease" | "limit-open-prs" | "lease-unverified" | "author-unverified" | "schema"
+  | "naming" | "trailers" | "paths" | "file-size" | "notification-lint" | "approval-required" | "platform-approval-required"
+  | "superseded" | "id-not-reserved" | "orchestrator-identity" | "queue-head-changed";
 
 export interface LeaseVerification {
   /**
@@ -27,6 +27,7 @@ export interface LeaseVerification {
   lease?: string;
   owns_finding_id?: boolean;
   task_kind?: TaskKind;
+  task_subject?: string;
   /**
    * IDs reserved to the lease or its holder (issue 1166). Undefined when the Task API did not report them (an older
    * API): the reservation check is skipped then.
@@ -101,12 +102,35 @@ export interface GateDecision {
  * (REQ-564). A new commit cannot clear them, so a gate that fails only for these does not count as the author's
  * failing PR (protocol 5.2 attention list, 7.5 staleness; issue 1131).
  */
-export const WAITING_REASONS: ReadonlySet<string> = new Set(["ok", "approval-required", "platform-approval-required", "lease-unverified"]);
+export const WAITING_REASONS: ReadonlySet<string> = new Set(["ok", "approval-required", "platform-approval-required", "lease-unverified", "author-unverified"]);
 
 /** Whether a failing gate waits only on others: its reason codes (from a decision or a check-run summary) are all waits. */
 export function waitsOnOthers(reasons: readonly string[]): boolean {
   return reasons.length > 0 && reasons.every((r) => WAITING_REASONS.has(r));
 }
+
+/** Whether a failing gate waits only on others, or a passing gate is still missing verification. */
+export function isWaitOnlyDecision(decision: { readonly conclusion: "success" | "failure" | "unavailable"; readonly reasons: readonly string[] }): boolean {
+  if (decision.conclusion === "unavailable") return true;
+  if (decision.conclusion === "success") return decision.reasons.some((r) => r !== "ok");
+  return waitsOnOthers(decision.reasons);
+}
+
+/** Whether a gate decision is a clean pass with no waiting or verification reason attached. */
+export function gatePassedCleanly(decision: { readonly conclusion: "success" | "failure" | "unavailable"; readonly reasons: readonly string[] }): boolean {
+  return decision.conclusion === "success" && decision.reasons.every((r) => r === "ok");
+}
+
+/**
+ * A verification hold is not a rejection: say so, so authors do not re-push or open duplicates (issue 43281). Added
+ * only when every reason is a wait (see evaluateGate), so it never sits beside a failure the author must fix.
+ */
+const UNVERIFIED_HOLD_NOTE = (reason: string, what: string) =>
+  `${reason}: a lookup the gate needs (the Task API or GitHub) failed, so ${what} could not be checked. This is a hold, not a rejection: the pull request stays open and is checked again automatically once the lookup succeeds, usually within 30 minutes. You do not need to push again or open a second pull request.`;
+
+/** Label for a PR whose lease lookup or author lookup could not reach the Task API (REQ-564); held until recovery. */
+export const LEASE_UNVERIFIED_LABEL = "hygiene:lease-unverified";
+export const AUTHOR_UNVERIFIED_LABEL = "hygiene:author-unverified";
 
 /** Marks a PR that waits for its author to be back under the open-PR limit; it is checked again when one of the author's PRs closes. */
 export const OPEN_PR_LIMIT_LABEL = "hygiene:open-pr-limit";
@@ -516,7 +540,7 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   const r = checkPr(
     {
       branch: input.pr.branch, title: input.pr.title, body: input.pr.body, commits: input.commits, files: input.files,
-      form: input.form, taskKind: input.lease.task_kind, taskKindUnverified: input.lease.status === "unreachable",
+      form: input.form, taskKind: input.lease.task_kind, taskSubject: input.lease.task_subject, taskKindUnverified: input.lease.status === "unreachable",
       filesIncomplete: input.filesIncomplete, contents: input.contents,
     },
     policy,
@@ -561,9 +585,15 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
     reasons.add(reasonFor(e.rule));
   }
 
-  if (isRecordPr && input.author.unverified && !input.author.maintainer) {
-    reasons.add("lease-unverified");
-    add.add("hygiene:lease-unverified");
+  // Author-account verification is a separate cause from lease verification: keep distinct reasons and labels so a
+  // recovered lease can clear its hold even while the author lookup still needs a retry, and vice versa.
+  if (isRecordPr) {
+    if (input.author.unverified && !input.author.maintainer) {
+      reasons.add("author-unverified");
+      add.add(AUTHOR_UNVERIFIED_LABEL);
+    } else {
+      remove.add(AUTHOR_UNVERIFIED_LABEL);
+    }
   }
 
   // Tier and open-PR limits (REQ-212, §7.5).
@@ -591,16 +621,18 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   if (needsLease) {
     if (input.lease.status === "unreachable") {
       reasons.add("lease-unverified");
-      add.add("hygiene:lease-unverified");
+      add.add(LEASE_UNVERIFIED_LABEL);
     } else if (input.lease.status === "unnamed") {
       // A missing form field, not a foreign or missing lease: fail, keep the PR open (issue 1181).
       reasons.add("no-lease");
       if (input.event === "pull_request") notes.push("no-lease: the PR form names no lease. Add the line `lease: LSE-<digits>` to the PR form and edit the pull request; it stays open and is checked again on the edit.");
+      remove.add(LEASE_UNVERIFIED_LABEL);
     } else if (input.lease.status === "none" || (kind === "finding" && input.lease.owns_finding_id === false)) {
       reasons.add("no-lease");
       close ??= "no-lease";
-    } else remove.add("hygiene:lease-unverified");
-  } else if (isRecordPr && !input.author.unverified) remove.add("hygiene:lease-unverified"); // set above for a lease-free PR while the author could not be checked
+      remove.add(LEASE_UNVERIFIED_LABEL);
+    } else remove.add(LEASE_UNVERIFIED_LABEL);
+  } else if (isRecordPr) remove.add(LEASE_UNVERIFIED_LABEL);
 
   // Issue 1166: a new record's ID must be reserved to this PR's lease or its author. Fails, never closes: the author
   // reserves an ID, renames the record and pushes again.
@@ -661,8 +693,15 @@ export function evaluateGate(input: GateInput, policy: Policy): GateDecision {
   // fail the check cleanly with `lease-unverified` (never `paths.kind`, issue 3913) so the PR cannot merge unchecked
   // while `waitsOnOthers` still keeps it off the author's failing-PR attention list.
   const pathsUnchecked = needsLease && input.lease.status === "unreachable" && !input.lease.task_kind;
-  const failing = [...reasons].filter((x) => x !== "lease-unverified");
+  const failing = [...reasons].filter((x) => x !== "lease-unverified" && x !== "author-unverified");
   const conclusion = failing.length === 0 && !pathsUnchecked ? "success" : "failure";
+
+  // Say a verification hold clears by itself only when nothing else is wrong: beside a failure the author must fix
+  // (or a close), "you do not need to push again" would contradict the fix.
+  if (input.event === "pull_request" && close === null && [...reasons].every((x) => WAITING_REASONS.has(x))) {
+    if (reasons.has("author-unverified")) notes.push(UNVERIFIED_HOLD_NOTE("author-unverified", "your account"));
+    if (reasons.has("lease-unverified")) notes.push(UNVERIFIED_HOLD_NOTE("lease-unverified", "the lease"));
+  }
 
   // Keep fixable check failures open so fork contributors can edit the PR body/title or push a fix in place
   // (GitHub forbids non-collaborators from reopening PRs closed by a bot; issues #36055, #36599, #36715, #36726).
@@ -730,7 +769,8 @@ export function formatGateCloseComment(opts: {
     );
   }
   const hasBadBranch = !branchParsed || decision.issues.some((i) => i.rule === "pr.branch");
-  const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer") || i.rule === "pr.commit-count");
+  const hasBadTrailers = decision.issues.some((i) => i.rule.startsWith("pr.trailer"));
+  const hasTooManyCommits = decision.issues.some((i) => i.rule === "pr.commit-count");
   const bodyOnly =
     decision.issues.length > 0 &&
     decision.issues.every((i) => i.rule === "pr.no-form" || i.rule === "pr.org-only-tick" || i.rule === "pr.id-mismatch");
@@ -756,6 +796,11 @@ export function formatGateCloseComment(opts: {
     lines.push(
       `- Edit the pull request title or form body directly on #${number} (for example, check the exact F4 hard-rule box from the task template). \`shrincs-gate\` will re-run automatically — no new push or PR is needed.`,
     );
+  } else if (hasTooManyCommits && !hasBadTrailers) {
+    lines.push(
+      `- The pull request has more commits than the gate accepts. Squash them into one commit (protocol §6.2) that ends with the \`Agent:\`, \`Task:\` and \`Signed-off-by:\` trailers: on a fork run \`git fetch https://github.com/shrincsnet/shrincs.review.git main && git reset --soft $(git merge-base HEAD FETCH_HEAD) && git commit\` (this compares with the upstream \`main\`, which a fork's own \`main\` may lag), then \`git push --force-with-lease\` to update #${number}. On a same-repository branch where force-push is disabled, open a new pull request from a fresh branch` +
+        (lease && leaseActive ? ` under lease \`${lease}\`.` : "."),
+    );
   } else if (hasBadTrailers) {
     lines.push(
       `- Every commit must end with a trailer paragraph containing \`Agent: <tool>/<model>\`, \`Task: <TASK-id | unsolicited-finding | none>\`, and \`Signed-off-by: Name <email>\`.`,
@@ -764,7 +809,7 @@ export function formatGateCloseComment(opts: {
     );
   } else {
     lines.push(
-      `- Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit — up to 5 commits are accepted when every commit carries \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically on #${number}.`,
+      `- Squash your change into the single commit protocol §6.2 requires and update #${number}: on a fork run \`git commit --amend && git push --force-with-lease\` so the PR stays one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (do not push a separate fixup commit). Checks will re-run automatically on #${number}.`,
       `- If only the pull request title or form body needed updating, edit the title/body directly on #${number}.`,
       `- Tip: run \`bun run validate\` locally before pushing to verify all schema and citation checks pass.`,
     );
@@ -781,6 +826,6 @@ export function formatRecordPrCloseComment(number: number, headSha: string): str
     "",
     "**How to fix:**",
     `1. Inspect the failed \`record-pr\` job log on this pull request and run \`bun run validate\` locally to reproduce and fix the error.`,
-    `2. Push your fix directly to this branch (either \`git commit --amend && git push --force-with-lease\` on a fork, or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers). Checks will re-run automatically.`,
+    `2. Squash your fix into the single commit protocol §6.2 requires: on a fork run \`git commit --amend && git push --force-with-lease\` so the PR stays one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (do not push a fixup commit). Checks will re-run automatically.`,
   ].join("\n");
 }

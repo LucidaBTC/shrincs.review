@@ -1,11 +1,10 @@
 // API host release artifact: dist/api-host/api-host-<version>.tar.gz (+ .sha256, manifest.json).
 // Layout inside the tarball (top directory api-host-<version>/):
 //   bin/bun, bin/litestream            pinned binaries (infra/host/pins.json)
-//   app/server.js                      `bun build --target bun api/src/server.ts`
-//   app/read-worker.js                 `bun build --target bun api/src/read-worker.ts`, loaded by server.js from beside itself
-//   app/hostctl.js                     `bun build --target bun infra/host/src/hostctl.ts` (secrets, snapshot, export)
+//   bin/shrincs-api                    the Task API (rust-api/), built by scripts/package/rust-api.ts
+//   app/hostctl.js                     `bun build --target bun infra/host/src/hostctl.ts` (secrets, snapshot, upload of the export)
 //   content/                           the git-tracked files the API reads at run time, all mode 0644 (CONTENT_ROOT; ADR 5010)
-//   host/                              install.sh, systemd units, litestream template, README, pins, api.env.sample
+//   host/                              install.sh, operator commands, systemd units, litestream template, README, pins, api.env.sample
 //   release.json, SHA256SUMS
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +64,71 @@ async function download(url: string, cacheDir: string): Promise<Buffer> {
   return buf;
 }
 
+/** What an ELF program is for: class (32 or 64 bit), byte order and machine (183 = aarch64). Null when the bytes are no ELF program. */
+function elfTarget(b: Buffer): string | null {
+  if (b.length < 20 || b[0] !== 0x7f || b.subarray(1, 4).toString("latin1") !== "ELF") return null;
+  const [bits, order] = [b[4], b[5]];
+  if ((bits !== 1 && bits !== 2) || (order !== 1 && order !== 2)) return null;
+  const word = (at: number) => order === 1 ? b.readUInt16LE(at) : b.readUInt16BE(at);
+  const type = word(16);
+  // ET_EXEC or ET_DYN, not an object file or a core dump.
+  return type === 2 || type === 3 ? `class ${bits}, data ${order}, machine ${word(18)}` : null;
+}
+
+/** The Rust API binary, refused when it is no program for the machine the release's Bun is for. */
+export function rustApiFrom(file: Buffer, bun: Buffer): Buffer {
+  const target = elfTarget(file);
+  if (target === null) throw new Error("REFUSING: --rust-api is not an ELF program");
+  if (target !== elfTarget(bun)) throw new Error(`REFUSING: --rust-api is for another machine than bin/bun (ELF ${target}, want ${elfTarget(bun)})`);
+  return file;
+}
+
+/** The SQL of each migration: the raw strings of `MIGRATIONS` in rust-api/src/migrations.rs. */
+export function migrationSql(source: string): string[] {
+  const list = /const MIGRATIONS\b[^=]*=\s*&\[\n([\s\S]*?)\n\];/.exec(source)?.[1];
+  if (!list) throw new Error("cannot find MIGRATIONS in rust-api/src/migrations.rs");
+  return [...list.matchAll(/^ {2}r#"([\s\S]*?)"#,/gm)].map((m) => m[1] as string);
+}
+
+/** What the binary says about itself after `shrincs-api:<name>=` (rust-api/src/main.rs), or null. */
+export function binaryMark(binary: Buffer, name: string): string | null {
+  const mark = `shrincs-api:${name}=`, at = binary.indexOf(mark);
+  return at < 0 ? null : /^([0-9a-f]+);/.exec(binary.toString("latin1", at + mark.length, at + mark.length + 80))?.[1] ?? null;
+}
+
+/** Where rust-api.ts leaves the binary and the packager looks for it. */
+export const RUST_API_DEFAULT = "dist/rust-api/shrincs-api";
+
+/** The Dockerfile of the rust-api build. It shapes the binary, so it counts as a source, but is not copied into the build context. */
+export const RUST_API_DOCKERFILE = "scripts/package/rust-api.Dockerfile";
+
+/** Files outside rust-api/ that the program embeds with include_str!/include_bytes! (checked by package-host.test.ts). */
+export const RUST_API_EMBEDDED_FILES = ["checker/src/pin-citations.json"];
+
+/** The files that cargo reads for the binary, and the build itself. Files that Git does not know yet count too. */
+export function rustSourceFiles(repoRoot: string): string[] {
+  const files = run("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "rust-api/src", "rust-api/Cargo.toml", "rust-api/Cargo.lock", RUST_API_DOCKERFILE, ...RUST_API_EMBEDDED_FILES], repoRoot)
+    .split("\0").filter((f) => f && existsSync(join(repoRoot, f))).sort();
+  if (files.length < 4) throw new Error("rust-api/ is not in this checkout");
+  return files;
+}
+
+/** One digest of these files. rust-api.ts puts it into the binary. */
+export function rustSourceDigest(repoRoot: string): string {
+  return sha256Hex(Buffer.from(rustSourceFiles(repoRoot).map((f) => `${sha256Hex(readFileSync(join(repoRoot, f)))}  ${f}\n`).join("")));
+}
+
+/** The binary must come from this checkout, and know exactly its database migrations: the release before has to work after it. */
+function requireThisCheckout(repoRoot: string, binary: Buffer): void {
+  const sql = migrationSql(readFileSync(join(repoRoot, "rust-api", "src", "migrations.rs"), "utf8"));
+  const missing = sql.findIndex((s) => !binary.includes(s));
+  if (sql.length === 0 || missing >= 0) throw new Error(`REFUSING: --rust-api lacks database migration ${missing + 1} of this checkout. Build it again.`);
+  const known = binaryMark(binary, "migrations");
+  if (Number(known ?? NaN) !== sql.length) throw new Error(`REFUSING: --rust-api knows ${known === null ? "an unknown number of" : Number(known)} database migrations, this checkout has ${sql.length}. Build it from this checkout.`);
+  const source = binaryMark(binary, "source"), want = rustSourceDigest(repoRoot);
+  if (source !== want) throw new Error(`REFUSING: --rust-api was built from other sources (${source ?? "unknown"}, this checkout is ${want}). Run \`bun run package:rust-api\`.`);
+}
+
 function walkFiles(dir: string, prefix = ""): string[] {
   const out: string[] = [];
   for (const n of readdirSync(dir).sort()) {
@@ -85,6 +149,8 @@ export interface HostBuildOptions {
   /** Local Litestream release asset (otherwise downloaded only if downloadLitestream). */
   litestream?: string;
   downloadLitestream?: boolean;
+  /** The Task API, built for the host from this checkout (scripts/package/rust-api.ts). */
+  rustApi: string;
   cacheDir?: string;
   log?: (s: string) => void;
 }
@@ -99,6 +165,7 @@ export interface HostManifest {
   bun_version: string;
   litestream_version: string;
   files: number;
+  rust_api_sha256: string;
 }
 
 export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
@@ -110,26 +177,28 @@ export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
 
   // Binaries first: a refused pin should fail before the (slower) builds.
   const tgz = o.bunTgz ? readFileSync(o.bunTgz) : await download(o.pins.bun.tarball, cacheDir);
-  add("bin/bun", bunFromNpmTarball(tgz, o.pins.bun), 0o755);
+  const bun = bunFromNpmTarball(tgz, o.pins.bun);
+  add("bin/bun", bun, 0o755);
   let lsFile: Buffer;
   if (o.litestream) lsFile = readFileSync(o.litestream);
   else if (o.downloadLitestream) lsFile = await download(o.pins.litestream.url, cacheDir);
   else throw new Error("REFUSING: no Litestream binary. Pass --litestream <path to the release asset> or --download-litestream.");
   add("bin/litestream", litestreamFrom(lsFile, o.pins.litestream), 0o755);
+  if (!existsSync(o.rustApi)) throw new Error(`REFUSING: no Task API at ${o.rustApi}. Build it with \`bun run package:rust-api\`, or name it with --rust-api.`);
+  const rust = rustApiFrom(readFileSync(o.rustApi), bun);
+  requireThisCheckout(o.repoRoot, rust);
+  const rustSha = sha256Hex(rust);
+  add("bin/shrincs-api", rust, 0o755);
 
   const work = mkdtempSync(join(tmpdir(), "shrincs-host-"));
   try {
-    bunBuild("api/src/server.ts", join(work, "server.js"), o.repoRoot, { target: "bun" });
     bunBuild("infra/host/src/hostctl.ts", join(work, "hostctl.js"), o.repoRoot, { target: "bun" });
-    bunBuild("api/src/read-worker.ts", join(work, "read-worker.js"), o.repoRoot, { target: "bun" });
-    add("app/server.js", readFileSync(join(work, "server.js")));
-    add("app/read-worker.js", readFileSync(join(work, "read-worker.js")));
     add("app/hostctl.js", readFileSync(join(work, "hostctl.js")));
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
 
-  // Runtime content: strict allowlist of paths read by loadRepo(), server.ts, mcp/, and hostctl.ts (ADR 5010).
+  // Runtime content: strict allowlist of paths the API reads: checker/loader.rs, api_config.rs, mcp/ (ADR 5010).
   // Excludes site/, infra/, tests/, docs/, and untrusted executable crosstest harnesses; forces 0o644 on all content.
   const isRuntimeContent = (rel: string): boolean => {
     if (rel === "AGENTS.md") return true;
@@ -155,7 +224,7 @@ export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
   const commit = run("git", ["rev-parse", "HEAD"], o.repoRoot).trim();
   // git_commit_date: the API boots from synced main content only when it is newer than this (ADR 0031).
   const commitDate = run("git", ["show", "-s", "--format=%cI", "HEAD"], o.repoRoot).trim();
-  const release = { schema: "shrincs-api-host-release/1", version: o.version, git_commit: commit, git_commit_date: commitDate, bun: o.pins.bun.version, litestream: o.pins.litestream.version };
+  const release = { schema: "shrincs-api-host-release/1", version: o.version, git_commit: commit, git_commit_date: commitDate, bun: o.pins.bun.version, litestream: o.pins.litestream.version, rust_api_sha256: rustSha };
   add("release.json", Buffer.from(`${JSON.stringify(release, null, 2)}\n`));
   const sums = [...entries]
     .sort((a, b) => (a.name < b.name ? -1 : 1))
@@ -180,6 +249,7 @@ export async function packageHost(o: HostBuildOptions): Promise<HostManifest> {
   const manifest: HostManifest = {
     schema: "shrincs-api-host-manifest/1", version: o.version, git_commit: commit, artifact, sha256: sha, bytes: tar.length,
     bun_version: o.pins.bun.version, litestream_version: o.pins.litestream.version, files: entries.length - dirs.size,
+    rust_api_sha256: rustSha,
   };
   writeFileSync(join(o.outDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   log(`api-host ${artifact}  sha256=${sha}  bytes=${tar.length}`);

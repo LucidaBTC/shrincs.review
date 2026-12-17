@@ -121,6 +121,18 @@ variable "enable_orchestrator" {
   default = false
 }
 
+variable "orchestrator_session_secret_arn" {
+  description = "Optional full secret ARN for server sessions in the orchestrator."
+  type        = string
+  default     = null
+}
+
+variable "research_council_enabled" {
+  description = "Enable advisory question review when the orchestrator has session access."
+  type        = bool
+  default     = false
+}
+
 variable "enable_merge_train" {
   description = "ADR 5098: the merge-train host (modules/merge-train), its subnet source on the egress proxy, broker-train, the train events queue and webhook-ingest's train route. Default off."
   type        = bool
@@ -180,6 +192,12 @@ variable "enable_auto_reviewer" {
   description = "ADR 0035: the auto-reviewer Lambda, its Bedrock-scoped role, the API host invoke grant and the ALERT alarms. Default off."
   type        = bool
   default     = false
+}
+
+variable "auto_reviewer_session_secret_arn" {
+  description = "Optional full secret ARN for server sessions in the automatic reviewer."
+  type        = string
+  default     = null
 }
 
 variable "auto_reviewer_reserved_concurrency" {
@@ -407,4 +425,60 @@ variable "enable_waf" {
   description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site distribution."
   type        = bool
   default     = false
+}
+
+# ---- Clean organizational mirror bridge (shrincsnet/review-*) ----
+
+variable "enable_mirror_bridge" {
+  description = "Provision the shrincs-mirror-bot KMS key, broker, webhook ingest Function URL, feedback translator, and state table."
+  type        = bool
+  default     = false
+}
+
+variable "mirror_bridge_schedules_enabled" {
+  description = "Enable recurring EventBridge mirror sync and reconciliation triggers."
+  type        = bool
+  default     = false
+}
+
+variable "mirror_app_id" {
+  description = "GitHub App ID of shrincs-mirror-bot (non-secret)."
+  type        = string
+  default     = "6251738"
+}
+
+variable "mirror_installation_id" {
+  description = "GitHub App Installation ID of shrincs-mirror-bot installed on shrincsnet/review-* mirrors (non-secret)."
+  type        = string
+  default     = "193715370"
+}
+
+variable "mirror_allowed_repos" {
+  description = "Allowlist of clean mirror repositories inside shrincsnet/."
+  type        = list(string)
+  default = [
+    "shrincsnet/review-bitcoin-dev",
+    "shrincsnet/review-bdk-dev",
+    "shrincsnet/review-rust-miniscript-dev",
+    "shrincsnet/review-libshrincs",
+    "shrincsnet/review-bdk-hashcover",
+    "shrincsnet/review-shrincs-bip",
+    "shrincsnet/review-aws-lc",
+    "shrincsnet/review-schnorr448",
+  ]
+}
+
+variable "mirror_key_map" {
+  description = "Map of shrincsnet/review-* repository name to config/mirrors.yaml key."
+  type        = map(string)
+  default = {
+    "shrincsnet/review-bitcoin-dev"         = "net-node"
+    "shrincsnet/review-bdk-dev"             = "net-wallet"
+    "shrincsnet/review-rust-miniscript-dev" = "net-miniscript"
+    "shrincsnet/review-libshrincs"          = "libshrincs"
+    "shrincsnet/review-bdk-hashcover"       = "ext-bdk-hashcover"
+    "shrincsnet/review-shrincs-bip"         = "shrincs-bip"
+    "shrincsnet/review-aws-lc"              = "ext-aws-lc-p521"
+    "shrincsnet/review-schnorr448"          = "ext-schnorr448"
+  }
 }

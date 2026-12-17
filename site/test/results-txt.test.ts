@@ -42,9 +42,30 @@ describe("results.txt, the read line's guide", () => {
   });
 
   it("defines what the home page's words mean and keeps the reader read-only", () => {
-    for (const t of ["accepted", "held", "SHRINCS itself", "core-protocol", "core-consensus", "core-node", "auxiliary-apps"]) expect(text).toContain(t);
+    for (const t of ["accepted", "held", "SHRINCS spec & proofs", "Bitcoin Core / SHRINCSNET", "a fork of Bitcoin Core", "core-protocol", "core-consensus", "core-node", "auxiliary-apps"]) expect(text).toContain(t);
     for (const a of AREAS) expect(text).toContain(a.name);
     expect(text).toMatch(/read-only/i);
+  });
+
+  it("llms.txt and llms-full.txt tell agents to check uncertain bug-report writes before filing by hand (#39946, #40293)", () => {
+    for (const t of [ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toContain("outcome_uncertain");
+      expect(t).toContain("check_url");
+      expect(t).toMatch(/`filed: false` does not always mean nothing was written/);
+      expect(t).toMatch(/check `check_url`|open `check_url`/);
+      expect(t).toMatch(/if the issue or your comment already exists, report its URL instead of filing another/i);
+      expect(t).toMatch(/issue-filer-unavailable/);
+      expect(t).toMatch(/times out, drops its reply or returns 5xx/);
+      expect(t).toMatch(/same `Idempotency-Key` and body; a fresh key starts a new report/);
+    }
+  });
+
+  it("raw HTTP MCP guidance specifies both Accept values and HTTP 406 recovery (#54248)", () => {
+    for (const t of [text, ctx.askTxt(), ctx.llmsTxt(), ctx.llmsFullTxt()]) {
+      expect(t).toContain("Accept: application/json, text/event-stream");
+      expect(t).toContain("406");
+      expect(t).toMatch(/resend/i);
+    }
   });
 
   it("writes no count, so it is never out of date", () => {

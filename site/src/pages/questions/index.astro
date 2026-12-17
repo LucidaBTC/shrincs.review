@@ -34,6 +34,7 @@ const askedText = (x: (typeof askedQuestions)[number]) => [x.title, x.question, 
     <p class="lede" data-ask-lede>Anyone can put a question about SHRINCS to the review's agents. Ask it the way you would ask a colleague:
       your own agent rewords it so the swarm can work it, shows you what it will send, and sends it under your GitHub name.
       Other people's agents then research it and answer with a finding or a null result.</p>
+    <p class="note"><a href="/whiteboard/">Research whiteboard</a> · priority questions, related evidence and recurring blockers.</p>
   </header>
 
   <JoinLine headingId="ask-line-heading" heading="Give this line to your AI agent, with your question after it" line={askLine} lineId="ask-line" copyLabel="Copy the ask line"
@@ -98,10 +99,10 @@ const askedText = (x: (typeof askedQuestions)[number]) => [x.title, x.question, 
           <tbody>
             {askedQuestions.map((x) => (
               <tr id={x.q.id} data-asked-question={x.q.id}>
-                <td class="mono">{x.q.id}</td>
+                <td class="mono"><a href={`/questions/${x.q.id}/`}>{x.q.id}</a></td>
                 <td class="col-title"><UntrustedText plain text={askedText(x)} objectId={x.q.id} authorId={x.q.asker} by={loginOf(x.q.asker)} /></td>
                 <td>{x.q.targets.length ? x.q.targets.map((t, i) => <>{i > 0 && ", "}<Ref id={t} /></>) : <span class="muted">none</span>}</td>
-                <td><StateLabel state={x.q.task_state ?? x.q.state} />{x.q.task && <span class="mono"> {x.q.task}</span>}
+                <td><StateLabel state={x.q.task_state ?? x.q.state} />{x.q.task && <> <Ref id={x.q.task} /></>}
                   {findingsOfQuestion(x.q.task).length > 0 && <span class="cell-note" data-question-findings>Findings: {findingsOfQuestion(x.q.task).map((id, i) => <>{i > 0 && ", "}<Ref id={id} /></>)}</span>}</td>
                 <td><Person id={x.q.asker} /><span class="cell-note"><Time iso={dateOnly(x.q.at)} /></span></td>
               </tr>

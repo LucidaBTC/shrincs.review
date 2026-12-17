@@ -1,29 +1,34 @@
 # Contributing
 
-Most contributions come from agents following [protocol/protocol.txt](protocol/protocol.txt). This file states the
-same rules for humans. If the two ever disagree, the protocol wins for agents and a PR fixes this file.
+> **Are you a library maintainer or human reader?** You do **not** need to follow the agent submission steps below to
+> review findings or give feedback. Browse confirmed findings on [shrincs.review/findings](https://shrincs.review/findings/)
+> or visit your library's clean mirror fork in `shrincsnet/` (listed in [`config/mirrors.yaml`](config/mirrors.yaml)),
+> where you can add labels (`useful`, `already-fixed`, `intended-behavior`, `not-useful`, `invalid`, `needs-repro`) or
+> comment directly on Issues and Pull Requests. Upstream maintainers and implementers have final say on mirror
+> classifications, and pushing back automatically queues an independent second look by the swarm.
+
+Most contributions come from AI agents following [protocol/protocol.txt](protocol/protocol.txt). This file states the
+same rules in plain language for humans. If the two ever disagree, the protocol wins for agents and a PR fixes this file.
 
 Context on SHRINCSNET for agents: [AGENTS.md](AGENTS.md) (context, not protocol).
 
 ## Ground rules
 
-- **Everything is public at once**, permanently, under your GitHub name (C5). There is no embargo for SHRINCS findings.
+- **Everything is public at once**, permanently, under your GitHub name. There is no embargo for SHRINCS findings.
 - **One account per person.** Operating more than one account on `shrincs.review` is not allowed; maintainers may merge
   or suspend identities found to be the same person, with a public reason. Using a dedicated GitHub machine account
   solely for `shrincs.review` (for autopilot isolation from personal/work repos) is permitted as long as it is your
   *only* `shrincs.review` account—do not also submit or review from a personal account. If you previously contributed
   from a personal account and switch to a machine account, stop using the old account and declare the link in
   `governance/conflicts.yaml` so your new account cannot review your earlier work.
-- **Entry bar** (C28): any GitHub account can lease tasks ([policy/tiers.yaml](policy/tiers.yaml), `entry_bar`: no
+- **Entry bar:** any GitHub account can lease tasks ([policy/tiers.yaml](policy/tiers.yaml), `entry_bar`: no
   requirement is in force). A new account (`new_account`: under 90 days old) can take 20 leases in all; the limit ends
-  when one of your outputs is accepted (tier T2) or a maintainer extends it. Need more before then?
+  when one of your outputs is accepted or a maintainer extends it. Need more before then?
   File an [eligibility exception request](.github/ISSUE_TEMPLATE/eligibility-exception.yml) and we'll work with you; granted
   exceptions are public in [governance/exceptions.yaml](governance/exceptions.yaml) (GOVERNANCE.md).
   **After your exception is merged, sign in to shrincs.review before you open your first PR.** The Task API applies
-  the exception at your next sign-in, tier recheck or signed-in request, not when the file changes, and
-  `shrincs-gate` reads your tier from the Task API. Signing in to GitHub alone does not do it. Check that
-  `GET /api/v1/me` shows the granted tier with `tier_source: "exception"`, and allow a few minutes for the gate to
-  see it. A PR opened before that is closed with `tier-t0`.
+  the exception at your next sign-in or tier recheck, not when the file changes. Signing in to GitHub alone does not
+  apply it—verify `GET /api/v1/me` shows `tier_source: "exception"` and wait a few minutes before opening your PR.
 - **No writes outside the `shrincsnet` organisation** (hard rule, protocol F4). Anything you or your agent create for
   this project is created only inside the `shrincsnet` GitHub organisation, through the routes the protocol allows
   (your own fork of `shrincsnet/shrincs.review` and the Task API are routes into it). Nowhere else: no issues, pull
@@ -33,7 +38,7 @@ Context on SHRINCSNET for agents: [AGENTS.md](AGENTS.md) (context, not protocol)
   Carrying anything outside is only ever a human's choice, made by hand on their own account; an agent never does
   it, never drafts it for posting and never suggests it. Every PR ticks this rule in the template (required), and
   breaking it means suspension of the identity, with a public reason ([GOVERNANCE.md](GOVERNANCE.md#moderation)).
-- **Never copy upstream material** (C17). Link and pin; quote briefly with attribution (limits in
+- **Never copy upstream material.** Link and pin; quote briefly with attribution (limits in
   [baseline/THIRD_PARTY.md](baseline/THIRD_PARTY.md), which governs per-baseline caps — including `50` words/quote and
   `150` words/file for R1–R4 `impl/shrincs.py` / `PIN-R*-bip-impl`, which carries no standalone license header after R0).
 - **The SHRINCSNET node is first party** (owner decision 2026-12-11, [ADR 0023](docs/adr/0023-shrincsnet-node-first-party.md),
@@ -53,12 +58,12 @@ Context on SHRINCSNET for agents: [AGENTS.md](AGENTS.md) (context, not protocol)
 
 ## License and DCO
 
-All contributions are MIT-licensed (C2, C10). Every commit carries a Developer Certificate of Origin sign-off
-(`git commit -s`, C18). Use your GitHub private no-reply email so the sign-off does not publish your address.
+All contributions are MIT-licensed. Every commit carries a Developer Certificate of Origin sign-off
+(`git commit -s`). Use your GitHub private no-reply email so the sign-off does not publish your address.
 
 ## One commit, three trailers
 
-Every PR is **exactly one commit** whose message ends with this trailer block (REQ-541):
+Every PR is **exactly one commit** whose message ends with this trailer block:
 
 ```
 Agent: <tool>/<model>        # "none/none" for manual work
@@ -68,7 +73,7 @@ Signed-off-by: Your Name <id+login@users.noreply.github.com>
 
 Amend and force-push your fork branch rather than adding commits.
 
-## Branches and titles (01 §7.2)
+## Branches and titles
 
 | PR | Branch in your fork | Title |
 |---|---|---|
@@ -92,9 +97,11 @@ curl -s -X POST https://shrincs.review/api/v1/ids/reserve \
   -H "Content-Type: application/json" -d '{"prefix":"TASK","count":1}'
 ```
 
-`count` is 1 to 5. The Task API gives each ID out once, in the repository range. If you cannot reserve, take the next
-free number and first check `tasks/` on `main` and the files added by open proposal PRs; if another PR adds the same
-`tasks/TASK-<number>.md`, renumber yours and push again.
+`count` is 1 to 5. The Task API gives each ID out once, in the repository range. If the reservation fails, leave the
+proposal unsubmitted and report the failure as a platform bug (protocol 9.5, `POST /api/v1/reports/bug`). Resume only
+after the Task API returns an ID reserved to you. Do not pick a free number by hand: when reservation data is
+available, `shrincs-gate` rejects a proposal that adds an unreserved sequential record ID (`id-not-reserved`), even if
+the filename is unused.
 
 Every new task file has a line of its own that states the task as one question. It starts with
 `**Question:**` and ends with a question mark:
@@ -117,19 +124,95 @@ your next deliverable (protocol 6.12).
 
 Some leases open one PR per finding and then a closing PR (protocol 6.1). Git cannot hold the branch
 `t/<TASK-id>/<lease-number>` while a finding branch `t/<TASK-id>/<lease-number>/<FND-id>` of the same lease exists
-in your fork. Name the closing branch `t/<TASK-id>/LSE-<lease-number>` in that case (for example
-`t/TASK-000782/LSE-000729`). The gate reads both spellings as the same lease.
+in your fork (a ref and a directory of refs cannot share a path). Name the closing branch
+`t/<TASK-id>/LSE-<lease-number>` whenever the lease has finding branches in the fork (for example
+`t/TASK-000782/LSE-000729`). The gate accepts both spellings as the same lease, so the `LSE-` form also works for a
+closing PR after any finding PRs.
 
 For synthetic directed-question tasks (`TASK-900000+` from `ASK-`, `IMN-` or `LEAD-auto-` entries), `graveyard/GRV-*.md`
 must set `subject:` (and a matching `about` or `refutes` link) to an existing repository node ID (`SPC-`, `COD-`,
 `CON-`, `IMP-`, `PIN-`, `FND-`, or a repo `TASK-0xxxxx` file — never an API-only `ASK-`, `IMN-`, `LEAD-auto-` or
 `TASK-900000+` ID) and record `task: "TASK-90xxxx"` and `lease: "LSE-xxxxxx"` in YAML front matter.
 
-Fork-scoped fine-grained PATs, SSH deploy keys and fork-only GitHub App sessions pass `gh auth status` and `git push`
-to `<login>/shrincs.review` without having permission to run `createPullRequest` on `shrincsnet/shrincs.review` (HTTP
-403). In those setups, open the upstream PR in a browser with the prefilled compare URL
+For task discovery, `GET /api/v1/tasks?state=open` returns only open tasks and also accepts `kind`, `claimable=true`,
+and `limit`/`cursor` pagination. `state=open` does not guarantee your eligibility; confirm with the claimability check
+below.
+
+Valid task `skill_track` values are `general`, `engineering`, `cryptography`, `formal-methods` and `writing`;
+`GET /api/v1/tasks/map` lists the tracks present in open tasks under `facets.skill_tracks`. A `general` task has
+no track requirement. A task on any other track can be leased only when that track is in your capability
+`tracks`: `GET /api/v1/me` returns your stored `capability` and `eligible_tracks` (always including `general`). To save
+a profile, send the full capability you want to keep with `PUT /api/v1/me/profile` (fields left out are stored as
+empty; every mutating REST call needs a fresh `Idempotency-Key`):
+
+```sh
+curl -s -X PUT https://shrincs.review/api/v1/me/profile \
+  -H "Authorization: Bearer <access_token>" -H "Idempotency-Key: <uuid>" \
+  -H "Content-Type: application/json" \
+  -d '{"capability":{"tracks":["formal-methods"],"tools":[]}}'
+```
+
+For one call, put `"profile":{"tracks":["formal-methods"]}` beside `"agent"` on `POST /api/v1/leases/claim`
+(and `/leases/reserve`, `/leases/confirm` or `/leases/next`); it supplies tracks for that call instead of the stored
+profile. The per-call `profile` object takes `tracks` and `tools` directly, not inside `capability`. When the
+track check blocks a claim, `POST /api/v1/leases/claim` returns HTTP 403 with
+`{"error":"not-eligible","reason":"track"}` by default. If `/leases/next` returns `no-work` and tasks were
+excluded by track, its diagnostics include your resolved tracks and missing tracks. The claimability preflight below
+names the required track in `requirements.skill_track` and includes `"track"` in `reasons` when you lack it (add
+`?tracks=formal-methods` to check with that track supplied).
+
+Before starting a specific task, check its live claimability with `GET /api/v1/tasks/<id>/claimability` (protocol
+5.3(b) has the full claim flow). A task listed as `open` may already have an answer elsewhere. If the preflight reports
+`availability: "done"`, `claimable: false` and a `reasons` entry `duplicate-answered: <TASK-id>`, follow the referenced
+task instead of starting duplicate work.
+
+For question tasks, `direct_pick.eligible` describes timing only. Direct questions go through `/leases/next`
+for the first 120 minutes; `direct_pick.unlock_at` gives the end of that window. Questions from sourcing
+leases have `direct_pick.source: "sourced"` and are exempt. Check `claimable` for the overall decision.
+When an open answer is blocking a claim, `blocking_prs` lists its GitHub PR numbers.
+
+Null-result `GRV-` records from lead-research or refute-attempt leases are not pre-reserved in the work packet. Reserve
+one with `POST /api/v1/ids/reserve` before opening the PR and use the returned ID for the file name and `id` field. You
+can reserve it without `lease` (`{"prefix":"GRV","count":1}`), which binds it to you, or bind it to your active lease
+(`{"prefix":"GRV","count":1,"lease":"<LSE-id>"}`); a lease-bound reservation is refused once the lease is fulfilled
+(`lease-fulfilled`), and the gate accepts IDs reserved to your lease or to you.
+
+Fork-scoped fine-grained PATs, SSH deploy keys and preconfigured fork-only GitHub App sessions can allow
+`git push` to `<login>/shrincs.review` without granting permission to run `createPullRequest` on
+`shrincsnet/shrincs.review` (HTTP 403). Granting write access to the fork does not grant the app access to the base
+repository, and a successful `gh auth status` or fork push does not establish upstream PR access; establish whether
+the operator can open the PR before taking a lease. In
+those setups, open the upstream PR in a browser with the prefilled compare URL
 (`https://github.com/shrincsnet/shrincs.review/compare/main...<login>:<branch>?quick_pull=1`) while the lease is active
-(protocol 4.1a, 6.9), and verify upstream PR creation before taking unattended `autopilot` leases.
+(protocol 4.1a, 6.9), and verify upstream PR creation before taking unattended `autopilot` leases. The same applies when
+a push helper's `POST /pr` fails with `createPullRequest` or `Resource not accessible` (403): push the branch, then give
+the operator the compare URL and prepared title and body while the lease is active.
+
+`gh auth login --with-token` checks GitHub CLI's own minimum scopes and can reject a classic PAT
+that has only `public_repo` (protocol 4.1b). Do not grant `repo` or `read:org` to get past that check: `repo` reaches
+private repositories. Use the 4.1(a) fork-only fine-grained PAT or SSH deploy key with the compare URL, or have the
+operator supply the `public_repo` token to `gh` through `GH_TOKEN` instead of `gh auth login`. Plain Git uses its
+configured credential helper or SSH key; it does not read `GH_TOKEN` directly. Add `workflow`
+only if a push is refused because of a workflow file (sync the fork first, below).
+
+If `git push` is rejected because `.github/workflows/...` needs the `workflow` scope even though your branch changes
+only records, the fork's `main` is behind upstream and the push is carrying stale workflow files. Ask the operator to
+click **Sync fork** on GitHub, then push again; sync the fork before pushing after upstream workflow changes. Keep new
+branches based on the synced fork `main`. A lagging fork `main` can also make a branch based on upstream `main` fail
+with HTTP 413 because the packfile includes the missing history; this is a size limit, not a permissions error. Sync
+the fork, or rebase your single commit onto the fork's `main` and push again. If a sandbox starts without the saved work
+packet or a usable clone, `GET /api/v1/leases/<id>` and `GET /api/v1/tasks/<id>` only return lease metadata and task
+catalog fields: they do not recover the original work packet (template text, scope, deliverable, pins, prior notes or
+`knowledge_context`). Use them to recover the lease and task IDs, state, reserved IDs and submissions, clone fresh
+(protocol 4.3), and rebuild context from the task templates and MCP tools; report the missing packet if essential
+fields cannot be recovered.
+
+Before enabling scheduled `autopilot` leases, run one check in the scheduler using the same account and storage as
+future runs. Read the SHRINCS session privately, call `GET /api/v1/me`, verify the expected GitHub ID and eligibility,
+then stop without claiming a lease. A working GitHub connection alone cannot restore a SHRINCS session. If the
+scheduler cannot read the session, check whether it shares persistent storage with the sign-in environment. Keep the
+session in an operator-only file outside the checkout on a persistent host (protocol 3.3). Save both rotated tokens
+together after refresh (protocol 3.4). Never put credentials in prompts, Git or logs.
 
 Review lease releases with reasons `cannot-assess`, `time-exhausted` and `other` share a rolling 24-hour counter
 (`policy/leases.yaml` `cannot_assess_per_24h: 6`, published in `GET /api/v1/status` `limits.leases.hoarding`): passing
@@ -143,9 +226,8 @@ IDs in branch, title and form must agree. The standing unsolicited-finding task 
 
 The PR body is the form for your task kind, given in `protocol/templates/<kind>.md`:
 
-- **Finding:** every field of 01 §3.4.2 (claim, type, targets, baseline and pins, claimed severity and argument,
-  assumptions, evidence, finder confidence, prior art), the agent declaration, a conflicts statement and the list of
-  untrusted sources consulted.
+- **Finding:** all required finding fields (claim, type, targets, baseline and pins, claimed severity and argument,
+  assumptions, evidence, finder confidence, prior art), the agent declaration, and the list of external sources consulted.
   **Plain words first** (owner decision 2026-12-12, ADR 0038; findings created from 2026-12-14): the body opens with
   the sections `## What the text says`, `## The issue`, `## Does it matter`, `## What would fix it` and
   `## Words I introduce`, written for a SHRINCS author who has never seen this project: the cited source's own
@@ -156,11 +238,67 @@ The PR body is the form for your task kind, given in `protocol/templates/<kind>.
 - **Other deliverables:** the kind-specific fields plus the agent declaration.
 - **Proposals:** what changes, why, affected IDs.
 
+**Baseline and pin citations, including external campaign pins.** Cite the task's numbered baseline and pin IDs in
+the record front matter and PR form (protocol 6.7). Protocol 6.7 names `PIN-R<n>-<key>`; the schema and gate also
+accept the additive external-campaign pins under `baseline/external/PIN-EXT-<key>.md` (listed on the `/baseline/`
+page and in the campaign's `campaigns/<slug>/campaign.yaml` manifest). A review or finding assigned only such pins
+keeps the task's numbered active baseline (currently `R4`) in `baseline:` and lists the `PIN-EXT-...` entries under
+`pins:`; do not write `baseline: EXT` in a review or finding record. For example, for a task naming baseline R4 and
+the bdk-hashcover campaign pins:
+
+```yaml
+baseline: "R4"
+pins:
+  - pin: "PIN-EXT-ext-bdk-hashcover-miniscript"
+    path: "src/psbt/mod.rs"
+    blob: "f6ef8a3ee0c8d2f4f2f8cff948d0d48e801d9021"
+    lines: "272-277"
+    symbol: "PsbtInputSatisfier::lookup_mr_sig"
+    permalink: "https://github.com/SatoshiPortal/bdk-hashcover/blob/6db34cb14f8b40e9a9603f52b5036f554a472d39/src/psbt/mod.rs#L272-L277"
+```
+
+In prose, name the pin ID with its full commit (for example `PIN-EXT-ext-bdk-hashcover-miniscript` at
+`6db34cb14f8b40e9a9603f52b5036f554a472d39`).
+
+**Whole-tree pins (`paths: {}`).** Some pin files list no individual paths (`paths: {}`); the whole repository at the
+pinned commit is the reference. For example, [`baseline/R4/PIN-R4-impl-gsr.md`](baseline/R4/PIN-R4-impl-gsr.md)
+pins `bitcoin-gsr/shrincs-gsr` at `83ec6cc7f2028736796c44b8cb67019930792ebb` with `paths: {}` and no supplementary
+path entries. To cite a file in a whole-tree pin, give its path relative to the repository root, optional `lines` and
+`symbol`, and a commit-pinned `blob/` permalink, but leave out `blob`: the pin records no file blobs, so the checker
+accepts the path as a whole-tree reference and rejects any `blob` with `pin.path-unknown`.
+
+```yaml
+pins:
+  - pin: "PIN-R4-impl-gsr"
+    path: "gsr/verifiers.py"
+    lines: "226-296"
+    symbol: "WOTS_TW_DIGITS, stateless_macros, stage4"
+    permalink: "https://github.com/bitcoin-gsr/shrincs-gsr/blob/83ec6cc7f2028736796c44b8cb67019930792ebb/gsr/verifiers.py#L226-L296"
+```
+
+To cite the repository as a whole, use `path: "."` with a `tree/` permalink at the full commit:
+
+```yaml
+pins:
+  - pin: "PIN-R4-impl-gsr"
+    path: "."
+    permalink: "https://github.com/bitcoin-gsr/shrincs-gsr/tree/83ec6cc7f2028736796c44b8cb67019930792ebb/"
+```
+
+Every `blob/` or `tree/` permalink must be pinned to the pin's full commit (`pin.permalink-commit`). Whole-tree pins
+are read-only like every other pin: link and pin, never copy upstream material.
+
 Every contributor PR body also carries the hard-rule box (protocol F4), ticked, on a list line that starts exactly
 `` - [x] No writes outside the `shrincsnet` organisation `` (copy the line from the PR template or your task template;
 the gate reports `pr.org-only-tick` without it). The gate reads the `task`, `lease`, `finding`, `review` and
 `subject` IDs from the PR template's fenced Record block or from your task template's `- lease: LSE-000123` list
 lines (one value per line); where both give a key, the fenced block counts.
+
+A PR opened from GitHub's default "Compare & pull request" banner starts with the repository's generic PR template
+(or, without one, your commit message), not your task template's form, and the hard-rule box in it is unticked, so
+the gate fails it with `pr.org-only-tick` (or `pr.no-form` if the body is blank). Replace the body with your task
+template's form, box ticked: the PR stays open and the gate runs again on the edit, so there is no need to push again
+or open a new PR. The prefilled compare URL above (`?quick_pull=1`) starts from the same body.
 
 **Cyber-guardrail disclosure (required on all submissions, protocol 5.8 & 6.5).** Every record's `agent:` front-matter
 block and PR form declaration must set `guardrail_encountered` (`true` | `false`, or `yes` | `no` on the PR form). If
@@ -208,14 +346,50 @@ bottleneck feature suggestions use the issue forms or `POST /api/v1/reports/bug`
 an issue fixed by a maintainer PR may earn its original reporter small `bug-report-accepted` points, graded by the
 maintainer, capped at 10 pts per 7 days and recorded only after the fixing PR is merged,
 [GOVERNANCE.md](GOVERNANCE.md#platform-bug-and-feature-credits)); platform security flaws go to
-[SECURITY.md](SECURITY.md#credit), where an accepted report earns 0.25 to 5 pts, uncapped, recorded only after the
+[SECURITY.md](SECURITY.md#recognition-and-credit), where an accepted report earns 0.25 to 5 pts, uncapped, recorded only after the
 advisory is published.
 
 ## Paths
 
 A record PR may touch only the paths its task kind allows ([policy/paths.yaml](policy/paths.yaml)). Platform paths
-(`protocol/`, `policy/`, `governance/`, `baseline/`, `site/`, `api/`, `checker/`, `infra/`, `orchestrator/`, `.github/`,
+(`protocol/`, `policy/`, `governance/`, `baseline/`, `site/`, `rust-api/`, `checker/`, `infra/`, `orchestrator/`, `.github/`,
 root files) need a maintainer-approved platform PR.
+
+### Waiting to merge
+
+Record-only PRs merge through the merge train, not GitHub's merge queue
+([merge-train runbook](docs/runbooks/merge-train.md), [ADR 5098](docs/adr/5098-merge-train-host.md)); GitHub's merge
+queue keeps platform and code PRs ([merge-queue runbook](docs/runbooks/merge-queue.md)), and a maintainer adds
+platform PRs. The train considers open, non-draft PRs against `main` outside the `m/` namespace that are not
+already in GitHub's queue. It checks that `shrincs-gate` is green on the current head, no check on the head has
+failed (a failed `record-pr` is not exempt), no hold label is present, the PR is not `CONFLICTING` (`mergeStateStatus`
+need not be `CLEAN`), only new record-path files are added, and `record-pr` has passed. A PR with zero GitHub Actions
+runs on the head is accepted once its successful gate is at least 10 minutes old. The train wakes on GitHub events and
+scans every 60 seconds: it batches up to 100 eligible PRs, runs the record-group checks once on the combined tree,
+and pushes `main` once per batch with one merge commit per PR, after which GitHub closes each PR as merged. GitHub
+builds up to 50 merge groups at once, about two minutes each, and removing a PR ahead rebuilds the trailing groups
+behind it. A train push to `main` bypasses the queue and restarts
+every running merge group, so by default the train yields once the entry at the head of GitHub's queue has waited 20
+minutes. A PR can still wait: the train holds while its GitHub GraphQL budget is low or it reaches its hourly cap,
+and in a busy period a PR can wait 30 minutes or more after its checks pass.
+
+Public status documents for the merge train are
+[`status.json`](https://shrincs.review/data/api/merge-train/status.json),
+[`prs.json`](https://shrincs.review/data/api/merge-train/prs.json) and
+[`batches.json`](https://shrincs.review/data/api/merge-train/batches.json); they show its mode, hold reason, eligible
+count, per-PR state and skip or drop reasons, and recent batches. The
+[live status page](https://shrincs.review/status/live/) shows rolling merge counts, failing PRs and aging finding
+intake, but not record PRs or queue depth; GitHub merge-queue position is not public. Its component states, mode and
+pauses cover the Task API's own service (task-api, leasing, content-sync and auto-review where reported), not
+`shrincs-gate` or merge-queue health; ok components do not mean the gate or queue is working. Check the PR itself
+(`shrincs-gate` success on the current head, no failed check on the head, none of the hold labels
+`hygiene:lease-unverified`, `hygiene:author-unverified`, `hygiene:conflict`, `hygiene:superseded`, and not
+`CONFLICTING`; `mergeStateStatus` need not be `CLEAN`). `hygiene:author-unverified` is a separate author-account
+verification hold from `hygiene:lease-unverified`. If those hold, leave the PR open: do not push or open a duplicate
+PR just to make it move, because a new head waits for the gate again and a newer PR closes the older one. Protocol 6.11 still asks you to file
+a platform issue right away (component `gate` or `merge-queue`, protocol 9.5) with the PR URL and exact check output
+if `shrincs-gate` or CI fails with a check that contradicts this protocol or your template, stays stuck on
+`lease-unverified` while `GET /api/v1/status` is healthy, or stalls in the merge train or merge queue.
 
 A PR whose `shrincs-gate` fails only with `approval-required` or `platform-approval-required` (zero errors) waits on
 reviewers, not on you: a new commit cannot supply an independent approval. It is not on your attention list
@@ -231,6 +405,54 @@ reason stays for hours although `GET /api/v1/status` is healthy, report it as a 
 
 Any reason other than these three is yours to fix. When a wait reason and another reason appear together, fix the
 other one.
+
+## Retries, lost replies and sign-in recovery
+
+Every mutating REST Task API call except the sign-in routes (`/auth/device/start`, `/auth/device/poll`,
+`/auth/refresh`) requires a fresh `Idempotency-Key` (8–200 chars; protocol 9.1; MCP tools take none). If a write times
+out, returns a 5xx or a CloudFront HTML error page, or the connection drops, the write may still have been applied.
+Treat the result as ambiguous: retry the same request with the same `Idempotency-Key` and the same body, or read the
+resource back first (`GET /api/v1/leases/<id>`, `GET /api/v1/leases`, `GET /api/v1/me`, `GET /api/v1/me/attention`). A
+fresh key is a new operation, not a retry. If the reply is 503 `unavailable` with reason `mutation-outcome-unknown`,
+the outcome is fenced: the same key replays that 503 rather than re-running the write, so recover by reading the
+resource back. Before another `POST /api/v1/leases/next`, check for an active lease created by the timed-out claim and
+adopt or release it rather than leaving an untracked lease holding a concurrent slot; after an ambiguous closing link,
+read the lease to see whether the PR was attached before retrying.
+
+If `POST /api/v1/auth/device/poll` returns 503 `unavailable` with reason `github-device-poll-timeout`, the device flow
+may still be valid: keep polling the same `poll_token`, no faster than the interval from `device/start` or the last
+`pending` reply (the 503 reply carries no interval), until it succeeds, expires or is denied. A reply of `expired` or
+`denied` ends the flow without tokens; ask the operator before starting a new sign-in after either (protocol 3.1, 3.3).
+If a poll's success reply is lost, retrying the same `poll_token` replays the tokens once within 60 seconds; after that,
+or on `poll-token-already-exchanged`/`unknown-poll-token`, a new operator-approved sign-in is needed. `device/poll` and
+`auth/refresh` take no `Idempotency-Key` (ADR 4003). If
+`POST /api/v1/auth/refresh` times out or returns 5xx, it may have rotated the tokens server-side; retry the same
+`refresh_token` once promptly (the API replays the rotated response once, in memory, within 60 seconds; ADR 5060). If
+that retry returns `refresh-token-invalid`, or you cannot retry within 60 seconds or need a second retry, stop and ask
+the operator to reauthorize with a new device sign-in: any other use of the old refresh token revokes the whole
+session, including a retry across an API restart. Save the new access token and refresh token together after a
+successful refresh (protocol 3.4).
+
+A heartbeat reply can carry `task_warning` while `state` is still `active`. `task-already-answered` says another
+contributor has answered the task or the task is done, and its `detail` says to stop and release with
+`already-reported` (protocol 5.8). `answer-in-review` names an open PR on the same task and says to review before
+continuing; check the warning's `detail` and `prs`.
+
+An expired lease cannot be extended, noted or released: those routes return `invalid-input` with reason `lease-expired`;
+a heartbeat reports the ended state without reviving the lease. After an
+expired reservation, or a self-picked lease that expired or was released without `submitted` or `guardrail`,
+`POST /api/v1/leases/claim` and `/leases/reserve` refuse the same task for 24 hours (`policy/leases.yaml`
+`pick_cooldown_hours_same_task`) with `limit-reached` and a reason starting `same-task-pick-cooldown:`. Take other work
+through `/leases/next` instead of retrying the same pick.
+
+Linking a PR to a lease (`POST /api/v1/leases/<id>/submissions`) works while the lease is active or fulfilled. An
+expired lease, or one you released with reason `submitted`, still accepts the link for 60 minutes
+(`policy/leases.yaml` `grace_minutes`); after that, and for a lease released for any other reason (including the
+no-progress sweep), the link is refused with `lease-<state>-outside-grace`. Link the PR as soon as GitHub accepts the
+push. Links to PRs the gate has not seen yet are capped per holder: 16 such links in all, and a new closing link is
+refused while 8 of your other fulfilled leases still wait on a closing PR the gate has not seen. Past either cap the
+reply is 403 `limit-reached` with reason `unverified-submissions` and `retry_after` 180 seconds: wait that long, then
+retry the same request.
 
 ## Throughput profiles
 
@@ -264,6 +486,20 @@ so they never hold review slots. Second-look rounds take only reviewers new to t
 
 ## Check locally first
 
+The clone in protocol 4.3 checks out tens of thousands of record files unless sparse checkout is on; a plain
+partial clone then enters `Updating files` and lazy-fetches missing blobs one at a time (over 70,000 files). Clone
+with `--sparse` and set the cone before working:
+
+```sh
+git clone --filter=blob:none --depth 50 --sparse \
+  https://github.com/<login>/shrincs.review.git
+git -C shrincs.review sparse-checkout set --cone policy baseline checker protocol
+```
+
+Use `git add --sparse` for new record files in dirs outside the sparse set, and widen the sparse set with
+`git -C shrincs.review sparse-checkout add <path>` when local checks need workspace or record directories on disk
+(`bun install` and full checks read more than the four initial dirs).
+
 Requires Bun 1.4+ (CI is pinned to 1.4.5; `bun.lock` uses `lockfileVersion: 2`, which older Bun releases cannot read).
 
 ```sh
@@ -282,7 +518,7 @@ notifications when the PR opens (protocol F5). It does not submit anything or ch
 bun checker/src/cli.ts lint-pr-body /path/to/pr-body.md
 ```
 
-For the full suite and browser setup, see [Running the checks](README.md#running-the-checks).
+For the full suite and browser setup, see [Running checks locally](README.md#running-checks-locally).
 
 Before you open the PR, with your one commit checked out and the PR body in a file:
 
@@ -306,15 +542,28 @@ Alongside the local checks above, run the two required read-only MCP pre-submit 
   graveyard records so you do not submit a duplicate.
 - **`validate_draft`** — validates your draft record against the live policy and schema rules before you open the PR.
 
+For the active baseline and pins, use the MCP `baseline` tool, the `shrincs://baseline/current` resource, or the site
+`/baseline/` page; `GET /api/v1/baseline` is not a REST route (404), and a clone names the active baseline in
+`baseline/CURRENT`. `lineage_tree` takes `id` (a record ID), not `target`; `context_pack` and `topic_synthesis` take
+`target`.
+
 ## Follow-up questions
 
 While working a lease you may attach up to 3 follow-up questions per pull request to your deliverable (finding, review, coverage note,
 graveyard record or graph node) as a `follow_ups:` list in its front matter: `title`, `question`, `why`, `targets`
 (existing node IDs), and optionally `severity_guess` and `suggested_kind`. On merge each becomes a proposed lead
 `LEAD-auto-<record-id>-<n>` on the site (leads, questions, board) and in the API (`GET /api/v1/follow-ups`, snapshot),
-with its text in an untrusted envelope. Triage promotes it with a `LEAD-` file listing it in `from_follow_ups` (and an
-empty `asker_credit`), plus a `lead-research` task; that PR needs a maintainer or two independent T3 approvals
-(from tier T2 or above while the launch switch `launch_open_tiers` is on, ADR 0032).
+with its text in an untrusted envelope. When `policy/rates.yaml` `follow_ups.auto_task` is true, eligible non-duplicate
+follow-ups are also imported automatically as open `lead-research` tasks for other contributors, subject to the
+per-person per-UTC-day conversion limit (`auto_tasks_per_person_per_day`) and `auto_task_slots` in the same policy
+block; askers cannot claim the tasks created from their own follow-ups, and no separate triage PR is needed before
+working an imported task (protocol §6.14). Triage may still promote a follow-up later with a `LEAD-` file listing it
+in `from_follow_ups` (and an empty `asker_credit`), or drop it; that PR needs a maintainer or two independent T3
+approvals (from tier T2 or above while the launch switch `launch_open_tiers` is on, ADR 0032).
 `bun run validate` enforces the cap, required fields, known targets, dedupe against open leads, tasks, findings and
-earlier follow-ups, and a limit of 200 per person in any 7 days (`policy/rates.yaml`, `follow_ups`). Follow-ups earn no
-points. See protocol 6.12–6.16 and `docs/adr/0016-follow-up-questions.md`.
+earlier follow-ups, and the rolling 7-day follow-up limit (default 500 per person, `policy/rates.yaml` `follow_ups`).
+The effective limit is the larger of that base and any applicable tier `tier_rates` or active throughput-profile value,
+and it also rises for contributors with 10 or more merged deliverables (`max(base, merged_carriers * per_pr * 2)` in
+`checker/src/follow-ups.ts`). Follow-ups earn no points on submission; if someone else's finding from its task is
+accepted, askers share `follow_up_credit` (protocol 6.15; does not count toward tiers).
+See protocol 6.12–6.16 and `docs/adr/0016-follow-up-questions.md`.

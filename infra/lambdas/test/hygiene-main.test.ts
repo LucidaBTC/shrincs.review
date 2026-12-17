@@ -287,7 +287,7 @@ describe("tar extractor", () => {
 });
 
 // ---- hygiene end to end with fakes
-const FORM = "## Record\n\n```\ntask: TASK-000001\nlease: 7\nfinding: FND-000005\nreview: none\nsubject: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
+const FORM = "## Record\n\n```\ntask: TASK-000001\nlease: 5\nfinding: FND-000005\nreview: none\nsubject: none\n```\n\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
 const MSG = "FND-000005 docs: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
 const FIXTURE = join(ROOT, "tests/fixtures/content");
 
@@ -344,7 +344,7 @@ function github(opts: HeadOpts = {}) {
     if (p === "/pulls/5" && r.method === "GET") {
       const head = opts.proposal
         ? { sha: HEAD, ref: "orchestrator/sched/1", repo: opts.proposal.repo ? { full_name: opts.proposal.repo } : null }
-        : { sha: HEAD, ref: "t/TASK-000001/7/FND-000005", repo: { full_name: "alice/shrincs.review" } };
+        : { sha: HEAD, ref: "t/TASK-000001/5/FND-000005", repo: { full_name: "alice/shrincs.review" } };
       return jsonResponse({ number: 5, node_id: "PR_5", state: "open", title: "FND-000005 docs: explainer wording about tree height", body: FORM, user: { id: 42, login: "alice" }, changed_files: opts.changedFiles ?? files.length, head, base: { sha: MAIN, ref: "main" }, labels: [{ name: "triage:needs-info" }, { name: "hygiene:lease-unverified" }], ...mergeState() });
     }
     if (p === `/git/commits/${MERGE}`) return jsonResponse({ sha: MERGE, parents: (opts.mergeParents ?? [MAIN, HEAD]).map((sha) => ({ sha })) });
@@ -391,7 +391,7 @@ function taskApi(leaseValid = true) {
     if (r.url.pathname === "/api/v1/snapshot") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
     const v = verifyInternal(HMAC, { timestamp: r.headers["x-shrincs-timestamp"], delivery: r.headers["x-shrincs-delivery"], signature: r.headers["x-shrincs-signature-256"] }, r.method === "GET" ? "" : r.body, new Date());
     if (!v.ok) return jsonResponse({ error: "unauthenticated", reason: v.reason }, 401);
-    if (r.url.pathname === "/internal/leases/verify") return jsonResponse(leaseValid ? { lease: "7", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"] } : { lease: "7", valid: false, reason: "lease-expired", kind: "area-review" });
+    if (r.url.pathname === "/internal/leases/verify") return jsonResponse(leaseValid ? { lease: "5", valid: true, reason: "ok", in_grace: false, kind: "area-review", reserved_ids: ["FND-000005"] } : { lease: "5", valid: false, reason: "lease-expired", kind: "area-review" });
     if (r.url.pathname === "/internal/people") return jsonResponse({ people: [{ id: 42, login: "alice", tier: "T1" }] });
     if (r.url.pathname === "/internal/events") {
       events.push({ delivery: v.delivery, body: JSON.parse(r.body) });
@@ -407,7 +407,7 @@ const quiet = { debug() {}, info() {}, warn() {}, error() {}, child() { return t
 
 const prEvent = (kind = "pull_request.opened"): NormalizedEvent => ({
   kind, delivery: "4f6c1d7e-0000-1111-2222-333344445555", repo: REPO, sender: { id: 42, login: "alice" },
-  pr: { number: 5, head_sha: HEAD, base_ref: "main", head_ref: "t/TASK-000001/7/FND-000005", head_repo: "alice/shrincs.review", title: "x", author_id: 42, author_login: "alice", state: "open", merged: false, merge_commit_sha: null },
+  pr: { number: 5, head_sha: HEAD, base_ref: "main", head_ref: "t/TASK-000001/5/FND-000005", head_repo: "alice/shrincs.review", title: "x", author_id: 42, author_login: "alice", state: "open", merged: false, merge_commit_sha: null },
 });
 
 function setup(leaseValid = true, opts: HeadOpts = {}) {
@@ -516,7 +516,7 @@ describe("hygiene with verified merge group CI", () => {
       if (path === "/actions/workflows/448495780/runs") return jsonResponse({ total_count: 1, workflow_runs: [
         { ...attempt, repository: repo, head_repository: repo },
       ] });
-      if (path === `/contents/${workflow.path}`) return jsonResponse({ path: workflow.path, type: "file", sha: "e44596023341d64ede229e5734d8ac003b8489d3" });
+      if (path === `/contents/${workflow.path}`) return jsonResponse({ path: workflow.path, type: "file", sha: "9d13e8f6611edb00ee769ee193f42cf3848aabe3" });
       if (path === `/actions/runs/17/attempts/${state.attempt}/jobs`) return jsonResponse({
         total_count: 1, jobs: [{ ...attempt, run_id: 17, name: "ci-merge-group" }],
       });
@@ -1009,7 +1009,7 @@ describe("hygiene main", () => {
     // Differential labels: the stale hygiene label goes; triage:* is never touched.
     expect(s.gh.labels).toEqual([{ remove: "hygiene:lease-unverified" }]);
     expect(s.api.events).toHaveLength(1);
-    expect(s.api.events[0]!.delivery).toBe("4f6c1d7e-0000-1111-2222-333344445555-hyg");
+    expect(s.api.events[0]!.delivery).toMatch(/^4f6c1d7e-0000-1111-2222-333344445555-hyg-[0-9a-f]{16}$/);
     expect(s.api.events[0]!.body).toMatchObject({ type: "pr.opened", pr: 5, submission_gate: "passed", finding: { id: "FND-000005" } });
     // No PR comments, and the token never left the API origin.
     expect(s.f.requests.some((q) => q.url.pathname.endsWith("/comments"))).toBe(false);
@@ -1025,7 +1025,7 @@ describe("hygiene main", () => {
       files: [
         f("findings/FND-000005/finding.md"),
         // Moved out of a platform path into an allowed record path: only the new path used to be checked.
-        f("findings/FND-000005/evidence/app.md", "renamed", "api/src/app.ts"),
+        f("findings/FND-000005/evidence/app.md", "renamed", "rust-api/src/app.ts"),
         f("findings/FND-000005/evidence/link.md"),
         f("findings/FND-000005/evidence/sub"),
       ],
@@ -1038,7 +1038,7 @@ describe("hygiene main", () => {
     const summary = (s.gh.checks[0] as { conclusion: string; output: { summary: string } });
     expect(summary.conclusion).toBe("failure");
     expect(summary.output.summary).toContain("platform-approval-required");
-    expect(summary.output.summary).toContain('- paths.not-allowed "api/src/app.ts"');
+    expect(summary.output.summary).toContain('- paths.not-allowed "rust-api/src/app.ts"');
     expect(summary.output.summary).toContain('- paths.special "findings/FND-000005/evidence/link.md"');
     expect(summary.output.summary).toContain('- paths.unreadable "findings/FND-000005/evidence/sub"');
     expect(s.api.events.map((e) => [e.body.checks, e.body.submission_gate])).toEqual([["failing", undefined]]); // no intake
@@ -1274,7 +1274,7 @@ None.
     expect(await under.h(closedEvent)).toEqual({ evaluated: [5], closed: [], intake: [] });
     expect(under.gh.checks).toEqual([expect.objectContaining({ head_sha: HEAD, conclusion: "success", external_id: "pr:5" })]);
     expect(under.gh.closed).toEqual([]);
-    expect(under.api.events).toEqual([]);
+    expect(under.api.events.map((e) => e.body)).toEqual([{ type: "pr.checks", pr: 5, conclusion: "success", head_sha: HEAD }]);
     const issueQueries = under.f.requests.filter((r) => r.url.pathname === `/repos/${REPO}/issues`).map((r) => [r.url.searchParams.get("creator"), r.url.searchParams.get("labels")]);
     expect(issueQueries).toEqual([["alice", "hygiene:open-pr-limit"], ["alice", null]]);
     expect(under.f.requests.some((r) => r.url.pathname === "/search/issues")).toBe(false);
@@ -1297,6 +1297,24 @@ None.
     const h = makeHygieneHandler(configFromEnv(env), { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"), fetch: fakeFetch(gh.route, api.route), sleep: async () => {}, scratchDir: mkdtempSync(join(tmpdir(), "hyg-")), logger: quiet });
     expect(((await h(prEvent("pull_request.synchronize"))) as HygieneResult).evaluated).toEqual([5]);
     expect(api.events[0]!.body.type).toBe("pr.synchronized");
+  });
+
+  it("still posts pr.opened intake after a slow lookup exhausts the lookup budget", async () => {
+    const gh = github();
+    const api = taskApi();
+    const slowDesignations = (r: FakeRequest): Response | Promise<Response> | undefined =>
+      r.url.origin === API && r.url.pathname === "/internal/designations" ? new Promise<Response>(() => {}) : undefined;
+    const f = fakeFetch(slowDesignations, gh.route, api.route);
+    const h = makeHygieneHandler(configFromEnv(env), {
+      secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: new FakeInvoker(), tokens: new StaticTokenSource("ghs_hygiene"),
+      fetch: f, sleep: async () => {}, scratchDir: mkdtempSync(join(tmpdir(), "hyg-")), logger: quiet,
+      lookupBudgetMs: 1_000,
+    });
+    const started = Date.now();
+    expect(await h(prEvent())).toEqual({ evaluated: [5], closed: [], intake: ["FND-000005"] });
+    expect(Date.now() - started).toBeLessThan(3_500);
+    expect(api.events).toHaveLength(1);
+    expect(api.events[0]!.body).toMatchObject({ type: "pr.opened", pr: 5, submission_gate: "passed" });
   });
 
   // Staging, session 3: `GET .../git/ref/heads/main -> 404` before main exists made every event a FunctionError

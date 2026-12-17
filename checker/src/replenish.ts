@@ -2,7 +2,7 @@
 // Task API offers "question sourcing" work: one person lists new security questions about one part of SHRINCS that
 // has little work recorded on it. This file holds the pure parts: the policy block, how many sourcing tasks are
 // needed, which part is chosen, the plain-language check on a sourced question and the pay for a batch. The Task API
-// (api/src/replenish.ts) does the rest.
+// (rust-api/src/replenish.rs) does the rest.
 import { excludedCampaignPinKeys } from "./campaigns.ts";
 import { pinKeyOf } from "./ids.ts";
 import { classifyCuratedNode, classifyTargetIdStratum, strataPolicy } from "./knowledge-web.ts";
@@ -102,6 +102,8 @@ export interface AreaOptions {
   policy?: Partial<Policy>;
   excludedPinKeys?: readonly string[];
   excludedPathPrefixes?: readonly string[];
+  /** Optional maintainer usefulness signals per pin key from clean mirror forks (boosts useful areas, cools down noisy ones). */
+  mirrorUtilityByPin?: ReadonlyMap<string, { useful: number; not_useful: number }>;
 }
 
 /** Lines a pin's `lines` field covers ("16-25", "3,10-12"), or null when it names none (the whole file). */
@@ -129,6 +131,8 @@ export interface Area {
   pins: string[];
   /** Records that name this part: findings, null results, coverage notes, question tasks, leads, questions. */
   existing: string[];
+  /** Adjusted exploration score used for ranking and the draw cutoff. Internal: not enumerable or serialized. */
+  score?: number;
 }
 
 /**
@@ -188,10 +192,34 @@ export function rankAreas(repo: RepoContent, extra: AreaMention[] = [], opts: Ar
   const excludedPrefixes = (opts.excludedPathPrefixes ?? repPol?.excluded_path_prefixes ?? [])
     .map((p) => p.replace(/^\.?\/+/, "").toLowerCase())
     .filter(Boolean);
+  const currentPins = repo.pins.filter((p) => p.data.baseline === repo.baselineCurrent);
+  const hasCurrentPins = currentPins.length > 0;
+  const utilityScore = (a: Area): number => {
+    if (!opts.mirrorUtilityByPin || opts.mirrorUtilityByPin.size === 0) return a.existing.length;
+    let useful = 0;
+    let notUseful = 0;
+    for (const pinId of a.pins) {
+      const s = opts.mirrorUtilityByPin.get(pinKeyOf(pinId));
+      if (!s) continue;
+      useful += s.useful;
+      notUseful += s.not_useful;
+    }
+    if (useful === 0 && notUseful === 0) return a.existing.length;
+    // Bounded adjustment: boost areas with confirmed useful findings (lower rank score), cool down noisy areas (higher score).
+    const delta = Math.max(-3, Math.min(3, notUseful - useful));
+    return a.existing.length + delta;
+  };
   const out: Area[] = [];
   for (const n of repo.nodes) {
     const id = n.data.id;
     if (typeof id !== "string" || !kinds.includes(id.split("-")[0] as string) || n.data.deprecated || parents.has(id)) continue;
+    // Only current-baseline parts: an older node's line span and text describe an earlier baseline.
+    if (typeof n.data.baseline === "string" && n.data.baseline !== repo.baselineCurrent) continue;
+    // When the checkout carries pins for the current baseline, reject a node that still cites an earlier baseline's pin.
+    if (hasCurrentPins && (n.data.pins ?? []).some((p) => {
+      const pin = typeof p?.pin === "string" ? /^PIN-(R\d+|EXT)-/.exec(p.pin) : null;
+      return pin !== null && pin[1] !== "EXT" && pin[1] !== repo.baselineCurrent;
+    })) continue;
     if (excludedPinSet.size > 0) {
       if (id.startsWith("IMP-") && excludedPinSet.has(id.slice(4))) continue;
       if ((n.data.pins ?? []).some((p) => typeof p?.pin === "string" && excludedPinSet.has(pinKeyOf(p.pin)))) continue;
@@ -206,13 +234,21 @@ export function rankAreas(repo: RepoContent, extra: AreaMention[] = [], opts: Ar
     if (where === null) continue; // no pinned text or code to read: not a part one can ask security questions about
     const span = lineCount(pin?.lines);
     if (span !== null && span < minLines) continue; // a few lines (a copyright notice, a changelog entry)
-    out.push({
+    const area: Area = {
       id, stratum: classifyCuratedNode(n, sp), label: areaLabel(n.data.title), path: n.path,
       pins: [...new Set((n.data.pins ?? []).map((p) => p.pin).filter((p): p is string => typeof p === "string"))],
       where, existing: [...(by.get(id) ?? [])].sort(),
-    });
+    };
+    // Keep the adjusted score for pickArea without changing the serialized Area shape.
+    Object.defineProperty(area, "score", { value: utilityScore(area), enumerable: false });
+    out.push(area);
   }
-  return out.sort((a, b) => a.existing.length - b.existing.length || a.id.localeCompare(b.id));
+  return out.sort((a, b) => areaScore(a) - areaScore(b) || a.existing.length - b.existing.length || a.id.localeCompare(b.id));
+}
+
+/** The adjusted score recorded by rankAreas; older hand-built Area values fall back to the raw count. */
+function areaScore(a: Area): number {
+  return a.score ?? a.existing.length;
 }
 
 /**
@@ -258,8 +294,8 @@ export function pickArea(
       }
     }
   }
-  const cutoff = (scoped[Math.min(Math.max(1, poolSize), scoped.length) - 1] as Area).existing.length;
-  const pool = scoped.filter((a) => a.existing.length <= cutoff);
+  const cutoff = areaScore(scoped[Math.min(Math.max(1, poolSize), scoped.length) - 1] as Area);
+  const pool = scoped.filter((a) => areaScore(a) <= cutoff);
   return pool[Math.min(pool.length - 1, Math.floor(u * pool.length))] as Area;
 }
 

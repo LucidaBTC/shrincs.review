@@ -39,6 +39,24 @@ export interface StrataPolicy {
   };
 }
 
+/**
+ * Canonical inventory-only / related-work-only / out-of-review-scope pin keys,
+ * synchronized with `policy/dispatch.yaml` `replenish.excluded_pin_keys`.
+ */
+export const DEFAULT_EXCLUDED_PIN_KEYS: readonly string[] = [
+  "net-explorer",
+  "impl-rue",
+  "impl-chialisp",
+  "rel-golf",
+  "rel-camus",
+  "rel-ff",
+  "famC-quip",
+  "famC-hashsig",
+  "famB-lock",
+  "famB-ledger",
+  "impl-bench",
+];
+
 export const DEFAULT_STRATA_POLICY: StrataPolicy = {
   version: "strata-3",
   strata: {
@@ -47,8 +65,8 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
       perimeter: "core",
       title: "SHRINCS Specification, Reference & Formal Proofs",
       short_title: "Spec & Formal Proofs",
-      summary: "The normative SHRINCS BIP specification (bip-XXXX.md, BIP PR 2407; SHRINCS.md), Python reference implementation (impl/shrincs.py), official vector generator, Security Analysis papers, and Rocq/Lean formalizations.",
-      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "libshrincs-full", "libshrincs-hgrind", "libshrincs-tutorial", "sa", "sa-lean-1", "sa-lean-2"],
+      summary: "The normative SHRINCS BIP specification (bip-XXXX.md, BIP PR 2407; SHRINCS.md), Python reference implementation (impl/shrincs.py), official vector generator, Security Analysis papers, Rocq/Lean formalizations, and candidate ECC upgrade primitives (NIST P-521 and Decaf448 specs & C/C++ reference implementations).",
+      pin_keys: ["bip", "bip-src", "bip-pr", "bip-impl", "bip-vectors", "bip-snapshot", "libshrincs", "libshrincs-full", "libshrincs-hgrind", "libshrincs-tutorial", "sa", "sa-lean-1", "sa-lean-2", "ext-fiat-crypto", "ext-aws-lc-p521", "ext-openssl-ecc", "ext-botan-p521", "ext-s2n-bignum-p521", "ext-rfc9496-decaf448", "ext-libdecaf", "ext-schnorr448", "ext-golditree-bips", "ext-boringssl-p521", "ext-go-p521", "ext-rustcrypto-p521", "ext-noble-curves-p521", "ext-pyca-cryptography-p521", "ext-mbedtls-p521", "ext-wolfssl-p521", "ext-bc-java-p521", "ext-ring-ecc"],
     },
     "core-consensus": {
       order: 2,
@@ -81,7 +99,7 @@ export const DEFAULT_STRATA_POLICY: StrataPolicy = {
     },
   },
   core_library_pin_keys: ["net-wallet", "net-miniscript"],
-  inventory_only_pin_keys: ["net-explorer"],
+  inventory_only_pin_keys: [...DEFAULT_EXCLUDED_PIN_KEYS],
   overrides: {
     concept_strata: { "CON-p2mr": "core-consensus" },
     net_node_non_consensus_cod_patterns: [
@@ -124,6 +142,7 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
   review_matched_accept: { informational: 75, low: 125, medium: 300, high: 600, critical: 1000 },
   accept_review_pool_max_multiples: 3,
   review_matched_duplicate: 100,
+  review_matched_trivial: 50,
   base_refute_rate: { informational: 100, low: 200, medium: 450, high: 1200, critical: 2400 },
   review_mismatched_accept: { informational: -100, low: -200, medium: -500, high: -1000, critical: -1800 },
   review_mismatched_refute: { informational: -40, low: -75, medium: -175, high: -400, critical: -750 },
@@ -147,7 +166,7 @@ export const DEFAULT_POINTS_POLICY: PointsPolicy = {
     deprioritized: 0.05,
   },
   core_library_pins: ["net-wallet", "net-miniscript"],
-  inventory_only_pins: ["net-explorer"],
+  inventory_only_pins: [...DEFAULT_EXCLUDED_PIN_KEYS],
   upgrade_hazard_bonus: { multiplier: 1.2, min_severity: "medium" },
   review_matched_object: 25,
   review_matched_deliverable: 75,
@@ -446,6 +465,7 @@ export function validatePointsPolicy(policy: Policy): Issue[] {
     "null_result_daily_cap",
     "failed_refutation_daily_cap",
     "deliverable_daily_cap",
+    "review_matched_trivial",
     "review_matched_deliverable",
     "review_matched_object_refute",
     "review_matched_deliverable_refute",

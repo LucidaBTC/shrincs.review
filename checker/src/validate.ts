@@ -1,5 +1,7 @@
 // Repo-wide validation: schemas, IDs, pins, typed links, cycles, required links, content and quote lints.
 // Used by the CLI (REQ-565) and by the hygiene gate on a PR's merged tree.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Designation } from "./auto-review.ts";
 import { campaignById, validateCampaigns } from "./campaigns.ts";
 import { recordContentSha256, validateKnowledgeWeb } from "./knowledge-web.ts";
@@ -19,7 +21,7 @@ import type { PinFrontMatter, PinRef, RecordFile, RepoContent, Tier } from "./mo
 import { buildPinMap, checkBaselineCurrent, checkNodePinCitations, checkPinCitations } from "./pins.ts";
 import { GENERATED_TASK_ID_FLOOR } from "./ids.ts";
 import { loadPolicy, validatePointsPolicy, type Policy } from "./policy.ts";
-import { nodeKindOf, validateRecord, type RecordKind } from "./schema.ts";
+import { nodeKindOf, validateRecord, validateWitnessManifest, type RecordKind } from "./schema.ts";
 
 /**
  * Records created on or after this date (or declaring protocol_version >= 0.3.5) must carry `agent.guardrail_encountered`.
@@ -232,6 +234,8 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("follow_up_max");
       break;
     case "finding":
+      copy("evidence_receipts");
+      copy("review_round");
       copy("authors");
       copy("claimed_severity");
       copy("finding_type");
@@ -242,8 +246,10 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("created");
       copy("title");
       copy("claim");
+      copy("misalignment_origin");
       break;
     case "review":
+      copy("evidence_receipts");
       copy("subject");
       copy("review_round");
       copy("verdict");
@@ -299,6 +305,22 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("authors");
       copy("created");
       break;
+    case "implementer-dossier":
+      copy("focus_entry");
+      copy("sources");
+      copy("targets");
+      copy("pins");
+      copy("authors");
+      copy("created");
+      copy("lease");
+      copy("task");
+      break;
+    case "coverage":
+      copy("pins");
+      copy("targets");
+      copy("created");
+      copy("lease");
+      break;
     default:
       copy("pins");
       copy("targets");
@@ -313,6 +335,20 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
  * parsed, drops its body, and compacts its front matter to only the fields cross-record checks read. Pass `results`
  * to validateContent as `prechecked`; the issues and their order are identical to validating the full loaded tree.
  */
+function lintRecordContent(rec: RecordFile<unknown>, contentLint: Policy["contentLint"]): Issue[] {
+  const out = lintContent(rec.body, rec.path, contentLint);
+  const receipts = (rec.data as { evidence_receipts?: unknown } | undefined)?.evidence_receipts;
+  if (Array.isArray(receipts)) {
+    receipts.forEach((entry, i) => {
+      if (!entry || typeof entry !== "object") return;
+      const e = entry as { claim?: unknown; limitations?: unknown };
+      const text = [typeof e.claim === "string" ? e.claim : "", typeof e.limitations === "string" ? e.limitations : ""].filter(Boolean).join("\n");
+      if (text) out.push(...lintContent(text, rec.path, contentLint).map((x) => ({ ...x, message: `evidence_receipts[${i}]: ${x.message}` })));
+    });
+  }
+  return out;
+}
+
 export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy) {
   const results = new WeakMap<RecordFile<unknown>, PrecheckedRecord>();
   const pinIssuesByPath = new Map<string, Issue[]>();
@@ -322,7 +358,7 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
     if (!kind) return;
     const d = rec.data as { created?: unknown; title?: unknown; baseline?: unknown; pins?: unknown } | undefined;
     const schema = validateRecord(kind, rec);
-    const content = lintContent(rec.body, rec.path, policy.contentLint);
+    const content = lintRecordContent(rec, policy.contentLint);
     const quoteIss = lintQuotes(rec.body, rec.path, pins, quotes);
     const subagents = subagentFlags(rec);
     const plainWriting =
@@ -365,6 +401,8 @@ export function streamChecksWhileLoading(pins: PinFrontMatter[], policy: Policy)
 }
 
 export interface ValidateOptions {
+  /** Strict prior-work checks: all paths by default (gate), changed paths for presubmit, empty for a snapshot. */
+  citationSubmissionPaths?: ReadonlySet<string>;
   implementerContext?: ImplementerContextIndex;
   /** Live effective tiers from the Task API (person id → Tier), overriding the governance-only fallback (issue 2890). */
   tiers?: ReadonlyMap<number, Tier>;
@@ -376,11 +414,14 @@ export interface ValidateOptions {
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>;
   /** Pin-citation issues already computed during streaming load (keyed by repo-relative path). */
   pinIssuesByPath?: ReadonlyMap<string, Issue[]>;
+  /** Optional phase callback for long local CLI runs (written to stderr by the caller, never stdout). */
+  onProgress?: (phase: string) => void;
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
 export function validateContent(repo: RepoContent, policy: Policy, opts: ValidateOptions = {}): Issue[] {
   const issues: Issue[] = [];
+  const report = (phase: string) => opts.onProgress?.(phase);
   const cache = opts.cache;
   const quotes = policy.quotes as unknown as QuotesPolicy;
   // With a cache, the pin list keeps its identity while every pin record does, so it can key the quote lint.
@@ -389,6 +430,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   const contentKey = cache ? JSON.stringify(policy.contentLint ?? null) : "";
   const quotesKey = cache ? JSON.stringify(quotes ?? null) : "";
   const allRecords = recordsWithKinds(repo);
+  report(`checking ${allRecords.length} record(s) for schema, content and quotes`);
   for (const [kind, rec] of allRecords) {
     const done = opts.prechecked?.get(rec);
     if (done) {
@@ -398,14 +440,15 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     if (cache) {
       // Per-record checks read only the record and these inputs (records from the cache are frozen and shared).
       issues.push(...cache.checksOf(`schema:${kind}`, rec, [], () => validateRecord(kind, rec)));
-      issues.push(...cache.checksOf("content", rec, [contentKey], () => lintContent(rec.body, rec.path, policy.contentLint)));
+      issues.push(...cache.checksOf("content", rec, [contentKey], () => lintRecordContent(rec, policy.contentLint)));
       issues.push(...cache.checksOf("quotes", rec, [pins, quotesKey], () => lintQuotes(rec.body, rec.path, pins, quotes)));
       continue;
     }
     issues.push(...validateRecord(kind, rec));
-    issues.push(...lintContent(rec.body, rec.path, policy.contentLint));
+    issues.push(...lintRecordContent(rec, policy.contentLint));
     issues.push(...lintQuotes(rec.body, rec.path, pins, quotes));
   }
+  report("checking agent guardrail disclosure");
   for (const [kind, rec] of allRecords) {
     if (kind === "person" || kind === "withdrawal") continue;
     const d = rec.data as { id?: unknown; created?: unknown; agent?: unknown } | undefined;
@@ -418,6 +461,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
       issues.push(err(rec.path, "agent.guardrail_encountered.required", "agent.guardrail_encountered (true | false) is required from protocol 0.3.5 / 2026-12-15"));
     }
   }
+  report("checking tasks, decisions and findings");
   const campaignsById = campaignById(repo.campaigns);
   for (const t of repo.tasks) {
     const n = /^TASK-(\d+)$/.exec(String(t.data.id ?? ""));
@@ -449,8 +493,29 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
     }
     checkDecisionAuthor(d);
   }
+  const validPinIds = new Set(repo.pins.map((p) => String(p.data.id)));
   for (const b of repo.findings) {
     for (const d of b.decisions) checkDecisionAuthor(d);
+    for (const rec of [b.finding, ...b.reviews]) {
+      if (!Array.isArray(rec.data.evidence_receipts)) continue;
+      for (const [i, receipt] of rec.data.evidence_receipts.entries()) {
+        if (typeof receipt?.evidence_path === "string" && !b.evidence.includes(receipt.evidence_path)) {
+          issues.push(err(rec.path, "receipt.missing-file", `evidence_receipts[${i}].evidence_path is missing from this finding`));
+        }
+      }
+    }
+    const witnessPath = `${b.dir}/evidence/witness.json`;
+    if (b.evidence.includes(witnessPath) && repo.root) {
+      const absWitness = join(repo.root, witnessPath);
+      if (existsSync(absWitness)) {
+        try {
+          const raw = readFileSync(absWitness, "utf8");
+          issues.push(...validateWitnessManifest(raw, witnessPath, { evidenceFiles: b.evidence, validPins: validPinIds }).issues);
+        } catch (e) {
+          issues.push(err(witnessPath, "witness.read", `cannot read witness manifest: ${(e as Error).message}`));
+        }
+      }
+    }
   }
   // OQ-15 (§3.4.2): high/critical claims by a T1 finder need operator_reviewed: yes. Live API effective tiers
   // (`opts.tiers`) take precedence so computed T2/T3 finders are not blocked (issue 2890); otherwise maintainers are
@@ -479,11 +544,13 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPlainWritingAll(repo));
   }
+  report("checking governance, campaigns, points and throughput policy");
   issues.push(...validateGovernance(repo.governance));
   issues.push(...validateCampaigns(repo.campaigns, repo.pins));
   issues.push(...validatePointsPolicy(policy));
   issues.push(...validateThroughput(policy, repo.governance));
   issues.push(...checkBaselineCurrent(repo));
+  report(`indexing repository graph (${allRecords.length} records, ${repo.nodes.length} nodes)`);
   const index = indexRepo(repo);
   issues.push(...index.issues);
   if (opts.pinIssuesByPath) {
@@ -495,6 +562,7 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else {
     issues.push(...checkPinCitations(repo, index));
   }
+  report("checking links, cycles, required links, follow-ups and implementer context");
   {
     const { issues: linkIssues, links } = checkLinks(index, policy);
     issues.push(...linkIssues);
@@ -521,17 +589,27 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: Validat
   } else if (designation) {
     streamOpts = { designation };
   }
+  report(`checking knowledge web (${repo.nodes.length} nodes)`);
   issues.push(...validateKnowledgeWeb(repo, policy, streamOpts));
-  issues.push(...checkPriorWorkCitations(repo, opts.prechecked));
+  report("checking prior-work citations");
+  issues.push(...checkPriorWorkCitations(repo, opts.prechecked, opts.citationSubmissionPaths));
   return issues;
 }
 
 interface PriorAnchorEntry {
   id: string;
+  prefix: string;
   kind: "finding" | "graveyard" | "coverage";
   date: string;
   seq: number;
   lease: string | null;
+  leaseSeq: number | undefined;
+}
+
+function citationLeaseSequence(lease: string | null): number | undefined {
+  if (!lease || !/^LSE-\d{6,}$/.test(lease)) return undefined;
+  const seq = Number(lease.slice(4));
+  return Number.isSafeInteger(seq) ? seq : undefined;
 }
 
 export function prefixOfRecordId(id: string): string {
@@ -567,6 +645,7 @@ function allAnchorsForIndex(data: Record<string, unknown>): string[] {
 export function checkPriorWorkCitations(
   repo: RepoContent,
   prechecked?: WeakMap<RecordFile<unknown>, PrecheckedRecord>,
+  submissionPaths?: ReadonlySet<string>,
 ): Issue[] {
   const candidates: { kind: "finding" | "graveyard"; rec: RecordFile<unknown> }[] = [];
   for (const b of repo.findings) {
@@ -583,12 +662,37 @@ export function checkPriorWorkCitations(
   if (candidates.length === 0) return [];
 
   const byAnchor = new Map<string, PriorAnchorEntry[]>();
+  // Sentinel meaning an ID appeared under more than one lease on this anchor (cannot be excluded by a single lease).
+  const MULTI_LEASE = Symbol("multi-lease");
+  const acceptableByAnchor = new Map<string, Map<string, string | null | typeof MULTI_LEASE>>();
+  const getAcceptable = (anchor: string): Map<string, string | null | typeof MULTI_LEASE> | undefined => {
+    let acc = acceptableByAnchor.get(anchor);
+    if (acc) return acc;
+    const entries = byAnchor.get(anchor);
+    if (!entries) return undefined;
+    acc = new Map();
+    for (const e of entries) {
+      const prev = acc.get(e.id);
+      if (prev === undefined) acc.set(e.id, e.lease);
+      else if (prev !== e.lease) acc.set(e.id, MULTI_LEASE);
+    }
+    acceptableByAnchor.set(anchor, acc);
+    return acc;
+  };
   const addEntry = (data: Record<string, unknown>, kind: PriorAnchorEntry["kind"]) => {
     const id = typeof data.id === "string" ? data.id : "";
     if (!id) return;
     const date = typeof data.created === "string" ? data.created.slice(0, 10) : "";
     const lease = typeof data.lease === "string" && data.lease ? data.lease : null;
-    const entry: PriorAnchorEntry = { id, kind, date, seq: seqOfRecordId(id), lease };
+    const entry: PriorAnchorEntry = {
+      id,
+      prefix: prefixOfRecordId(id),
+      kind,
+      date,
+      seq: seqOfRecordId(id),
+      lease,
+      leaseSeq: citationLeaseSequence(lease),
+    };
     for (const a of allAnchorsForIndex(data)) {
       let arr = byAnchor.get(a);
       if (!arr) {
@@ -614,52 +718,72 @@ export function checkPriorWorkCitations(
     const recPrefix = prefixOfRecordId(id);
     const recSeq = seqOfRecordId(id);
     const recLease = typeof d.lease === "string" && d.lease ? d.lease : null;
+    const leaseSeq = citationLeaseSequence(recLease);
+    const snapshot = submissionPaths !== undefined && !submissionPaths.has(rec.path);
 
-    const priorOlderDayIds = new Set<string>();
-    const priorSameDayIds = new Set<string>();
-    const priorAcceptableIds = new Set<string>();
-    let firstOlderAnchor: string | null = null;
-    let firstSameDayAnchor: string | null = null;
-    for (const a of anchors) {
-      for (const e of byAnchor.get(a) ?? []) {
-        if (e.id === id) continue;
-        if (recLease && e.lease === recLease) continue;
-        const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
-        const sameDay = Boolean(e.date && recDate && e.date === recDate);
-        const samePrefix = prefixOfRecordId(e.id) === recPrefix;
-        const isSameDayEarlierSeq = sameDay && samePrefix && e.seq < recSeq;
-        const isSameDayCrossPrefix = sameDay && !samePrefix;
-        if (!isOlderDay && !isSameDayEarlierSeq && !isSameDayCrossPrefix) continue;
-        priorAcceptableIds.add(e.id);
-        if (e.kind === "finding" || e.kind === "graveyard") {
-          if (isOlderDay) {
-            priorOlderDayIds.add(e.id);
-            firstOlderAnchor ??= a;
-          } else if (isSameDayEarlierSeq) {
-            priorSameDayIds.add(e.id);
-            firstSameDayAnchor ??= a;
+    // Fast path: if the record already cites any non-self, non-same-lease indexed record on any of its anchors,
+    // no error or flag can be emitted — skip scanning the anchor lists completely.
+    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
+    let citedAny = false;
+    if (mentioned.length > 0) {
+      outerCite: for (const m of mentioned) {
+        if (m === id) continue;
+        for (const a of anchors) {
+          const acc = getAcceptable(a);
+          if (!acc) continue;
+          const entryLease = acc.get(m);
+          if (entryLease !== undefined && (entryLease === MULTI_LEASE || !recLease || entryLease !== recLease)) {
+            citedAny = true;
+            break outerCite;
           }
         }
       }
     }
-    if (priorOlderDayIds.size === 0 && priorSameDayIds.size === 0) continue;
+    if (citedAny) continue;
 
-    const mentioned = prechecked?.get(rec)?.mentionedPriorIds ?? extractMentionedPriorIds(d, rec.body);
-    const citedAny = mentioned.some((m) => m !== id && priorAcceptableIds.has(m));
-    if (!citedAny) {
-      const strictOlder = priorOlderDayIds.size > 0;
-      const examples = [...(strictOlder ? priorOlderDayIds : priorSameDayIds)].slice(0, 5);
-      const anchor = (strictOlder ? firstOlderAnchor : firstSameDayAnchor) ?? anchors[0];
-      const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
-      const issueFn = strictOlder ? err : flag;
-      issues.push(
-        issueFn(
-          rec.path,
-          "prior-work.citation-required",
-          `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
-        ),
-      );
+    const priorOlderDayIds: string[] = [];
+    const ambiguousPriorIds: string[] = [];
+    let firstOlderAnchor: string | null = null;
+    let firstAmbiguousAnchor: string | null = null;
+    outerScan: for (const a of anchors) {
+      for (const e of byAnchor.get(a) ?? []) {
+        if (e.id === id) continue;
+        if (recLease && e.lease === recLease) continue;
+        if (e.kind !== "finding" && e.kind !== "graveyard") continue;
+        const isOlderDay = Boolean(e.date && recDate && e.date < recDate);
+        // A later lease can arrive with yesterday's local date. In a combined train tree that
+        // must not retroactively block an earlier lease. The PR gate checks changed paths
+        // in submission mode, where an older date still counts regardless of lease order.
+        const reversed = snapshot && leaseSeq !== undefined && e.leaseSeq !== undefined && e.leaseSeq > leaseSeq;
+        if (isOlderDay && !reversed) {
+          if (!priorOlderDayIds.includes(e.id)) {
+            priorOlderDayIds.push(e.id);
+            firstOlderAnchor ??= a;
+            if (priorOlderDayIds.length >= 5) break outerScan;
+          }
+        } else if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length < 5) {
+          const isSameDayEarlierSeq = Boolean(e.date && recDate && e.date === recDate) && e.prefix === recPrefix && e.seq < recSeq;
+          if ((isOlderDay || isSameDayEarlierSeq) && !ambiguousPriorIds.includes(e.id)) {
+            ambiguousPriorIds.push(e.id);
+            firstAmbiguousAnchor ??= a;
+          }
+        }
+      }
     }
+    if (priorOlderDayIds.length === 0 && ambiguousPriorIds.length === 0) continue;
+
+    const strictOlder = priorOlderDayIds.length > 0;
+    const examples = strictOlder ? priorOlderDayIds : ambiguousPriorIds;
+    const anchor = (strictOlder ? firstOlderAnchor : firstAmbiguousAnchor) ?? anchors[0];
+    const where = kind === "finding" ? "front-matter links (type cites or refines) or prior_art" : "front-matter links (type cites or refines) or the graveyard summary/body";
+    const issueFn = strictOlder ? err : flag;
+    issues.push(
+      issueFn(
+        rec.path,
+        "prior-work.citation-required",
+        `target ${anchor} already has prior swarm records (${examples.join(", ")}); cite at least one in ${where} and state how your check extends or differs from it (keep project IDs out of a finding's first four plain-writing sections)`,
+      ),
+    );
   }
   return issues;
 }
@@ -699,6 +823,6 @@ export function validateRepo(root: string, opts: ValidateOptions = {}): { repo: 
   const issues: Issue[] = [];
   const policy = loadPolicy(root);
   const repo = loadRepo(root, issues);
-  issues.push(...validateContent(repo, policy, opts));
+  issues.push(...validateContent(repo, policy, { citationSubmissionPaths: new Set(), ...opts }));
   return { repo, issues };
 }

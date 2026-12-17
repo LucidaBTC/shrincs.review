@@ -64,10 +64,31 @@ export function roundHalfEven(x: number): number {
   return Math.round(x);
 }
 
+/** Exact decimal remainders as integers, or null when inputs are outside the checked range. */
+function decimalRemainders(total: number, weights: number[]): bigint[] | null {
+  if (!Number.isSafeInteger(total)) return null;
+  const decimals: { digits: bigint; places: number }[] = [];
+  for (const weight of weights) {
+    if (!Number.isFinite(weight) || weight < 0) return null;
+    const [mantissa = "0", exp = "0"] = String(weight).split("e");
+    const [whole = "0", fraction = ""] = mantissa.split(".");
+    decimals.push({ digits: BigInt(whole + fraction), places: fraction.length - Number(exp) });
+  }
+  const scale = decimals.reduce((n, w) => (w.digits === 0n ? n : Math.max(n, w.places)), 0);
+  if (decimals.some((w) => w.digits !== 0n && scale - w.places > 38)) return null;
+  const max = (1n << 127n) - 1n;
+  const units = decimals.map((w) => (w.digits === 0n ? 0n : w.digits * 10n ** BigInt(scale - w.places)));
+  const denom = units.reduce((a, b) => a + b, 0n);
+  const magnitude = BigInt(Math.abs(total));
+  if (denom <= 0n || denom > max || units.some((unit) => unit < 0n || unit * magnitude > max)) return null;
+  return units.map((unit) => (unit * magnitude) % denom);
+}
+
 /**
  * Split an integer total by weights. Each share is rounded half-even; any residue from rounding is then
  * assigned ±1 centipoint at a time by largest remainder (ties: earlier index), so the parts always sum
- * exactly to the total (REQ-906: a split never raises the total). ADR-1004.
+ * exactly to the total (REQ-906: a split never raises the total). ADR-1004. Zero-weight shares get 0, and
+ * a non-negative total never gives a share a negative part.
  */
 export function splitHalfEven(total: number, weights: number[]): number[] {
   const sum = weights.reduce((a, b) => a + b, 0);
@@ -75,14 +96,33 @@ export function splitHalfEven(total: number, weights: number[]): number[] {
   const raw = weights.map((w) => (total * w) / sum);
   const parts = raw.map(roundHalfEven);
   let diff = total - parts.reduce((a, b) => a + b, 0);
-  const order = raw.map((r, i) => ({ i, rem: r - Math.floor(r) })).sort((a, b) => (diff > 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+  if (diff === 0) return parts.map((p) => (p === 0 ? 0 : p));
+  // Compare written decimal remainders as integers. Equivalent decimal weights can
+  // have unequal binary fractions after multiplication (e.g. 75 × 0.18 and 75 × 0.82).
+  const order = raw.map((r, i) => ({ i, rem: r - Math.floor(r) }));
+  const exact = decimalRemainders(total, weights);
+  if (exact) {
+    // Order residuals by the magnitude of the total so negative splits mirror positive ones, including
+    // integral shares whose remainder is zero.
+    const descending = (total >= 0 ? diff : -diff) > 0;
+    order.sort((a, b) => {
+      const ra = exact[a.i] ?? 0n;
+      const rb = exact[b.i] ?? 0n;
+      return ra === rb ? a.i - b.i : (ra < rb ? -1 : 1) * (descending ? -1 : 1);
+    });
+  } else {
+    order.sort((a, b) => (diff > 0 ? b.rem - a.rem : a.rem - b.rem) || a.i - b.i);
+  }
   for (let k = 0; diff !== 0 && k < order.length * 2; k++) {
     const idx = order[k % order.length]?.i ?? 0;
+    if (!((weights[idx] ?? 0) > 0)) continue;
+    if ((diff < 0 && total >= 0 && (parts[idx] ?? 0) <= 0)
+      || (diff > 0 && total < 0 && (parts[idx] ?? 0) >= 0)) continue;
     const step = diff > 0 ? 1 : -1;
     parts[idx] = (parts[idx] ?? 0) + step;
     diff -= step;
   }
-  return parts;
+  return parts.map((p) => (p === 0 ? 0 : p));
 }
 
 const WINDOW_30D_MS = 30 * 86_400_000;
@@ -198,15 +238,248 @@ export interface FindingPointsOptions {
   paidTimestamps?: Map<string, number[]>;
 }
 
-/**
- * Ledger drafts for one decided finding (§9.2). Non-terminal states yield nothing (REQ-901).
- * Pair cap and linked-people rules (REQ-909) apply to every review/refutation payout; the per-pair counts
- * include payouts made earlier in the same call through `paidInCall`.
- */
-export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp: PointsPolicy, opts: FindingPointsOptions, paidInCall = new Map<string, number>()): LedgerDraft[] {
+
+interface ReviewPayoutCandidate {
+  at: number;
+  subject: string;
+  review: string;
+  reviewer: number;
+  authors: number[];
+  linked: boolean;
+  event: string;
+  draft?: LedgerDraft;
+}
+
+interface PairCapStore {
+  inCall: Map<string, number>;
+  timestamps?: Map<string, number[]>;
+}
+
+interface PairCapSnapshot {
+  paidInCall?: [string, number][];
+  paidTimestamps?: [string, number[]][];
+}
+
+interface HistorySnapshot {
+  pairPaid: [number, number, number][];
+  linked: [number, number, boolean][];
+}
+
+interface ScopedReviewPairPlan {
+  explicitPaidInCall?: Map<string, number>;
+  explicitPaidTimestamps?: Map<string, number[]>;
+  pairCap: number;
+  history: HistorySnapshot;
+  paidSnapshot: PairCapSnapshot;
+  objectCandidates: ReviewPayoutCandidate[];
+  objectAdmitted: boolean[];
+  applied: boolean;
+}
+
+const reviewPairPlansByPaid = new WeakMap<object, ScopedReviewPairPlan>();
+const reviewPairPlansByTimestamps = new WeakMap<object, ScopedReviewPairPlan>();
+
+function snapshotExplicitPaid(paidInCall?: Map<string, number>, paidTimestamps?: Map<string, number[]>): PairCapSnapshot {
+  return {
+    ...(paidInCall ? { paidInCall: [...paidInCall.entries()] } : {}),
+    ...(paidTimestamps
+      ? { paidTimestamps: [...paidTimestamps].map(([key, list]): [string, number[]] => [key, [...list]]) }
+      : {}),
+  };
+}
+
+function samePairCapSnapshot(a: PairCapSnapshot, b: PairCapSnapshot): boolean {
+  if ((a.paidInCall === undefined) !== (b.paidInCall === undefined)) return false;
+  if ((a.paidTimestamps === undefined) !== (b.paidTimestamps === undefined)) return false;
+  if (a.paidInCall && b.paidInCall) {
+    if (a.paidInCall.length !== b.paidInCall.length) return false;
+    const expected = new Map(b.paidInCall);
+    for (const [key, count] of a.paidInCall) {
+      const previous = expected.get(key);
+      if (previous === undefined || !sameNumber(previous, count)) return false;
+    }
+  }
+  if (a.paidTimestamps && b.paidTimestamps) {
+    if (a.paidTimestamps.length !== b.paidTimestamps.length) return false;
+    const expected = new Map(b.paidTimestamps);
+    for (const [key, list] of a.paidTimestamps) {
+      const other = expected.get(key);
+      if (!other || other.length !== list.length || list.some((t, i) => !sameNumber(t, other[i]!))) return false;
+    }
+  }
+  return true;
+}
+
+function snapshotHistory(history: PointsHistory, candidates: ReviewPayoutCandidate[]): HistorySnapshot {
+  const pairPaid: [number, number, number][] = [];
+  const linked: [number, number, boolean][] = [];
+  const seen = new Set<string>();
+  for (const cand of candidates) {
+    for (const author of targetAuthorsOf(cand.authors)) {
+      const key = `${cand.reviewer}|${author}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      pairPaid.push([cand.reviewer, author, history.pairPaid?.(cand.reviewer, author) ?? 0]);
+      linked.push([cand.reviewer, author, history.linked?.(cand.reviewer, author) === true]);
+    }
+  }
+  return { pairPaid, linked };
+}
+
+function sameHistorySnapshot(history: PointsHistory, snapshot: HistorySnapshot): boolean {
+  return snapshot.pairPaid.every(([reviewer, author, prior]) => sameNumber(history.pairPaid?.(reviewer, author) ?? 0, prior))
+    && snapshot.linked.every(([reviewer, author, isLinked]) => (history.linked?.(reviewer, author) === true) === isLinked);
+}
+
+function getReviewPairPlan(
+  explicitPaidInCall?: Map<string, number>,
+  explicitPaidTimestamps?: Map<string, number[]>,
+): ScopedReviewPairPlan | undefined {
+  const plans = new Set<ScopedReviewPairPlan>();
+  if (explicitPaidInCall) {
+    const byPaid = reviewPairPlansByPaid.get(explicitPaidInCall);
+    if (byPaid) plans.add(byPaid);
+  }
+  if (explicitPaidTimestamps) {
+    const byTimestamps = reviewPairPlansByTimestamps.get(explicitPaidTimestamps);
+    if (byTimestamps) plans.add(byTimestamps);
+  }
+  if (plans.size > 1) throw new Error("review pair cap plan scope mismatch");
+  const plan = plans.values().next().value;
+  if (plan && (plan.explicitPaidInCall !== explicitPaidInCall || plan.explicitPaidTimestamps !== explicitPaidTimestamps)) {
+    throw new Error("review pair cap plan scope mismatch");
+  }
+  return plan;
+}
+
+function setReviewPairPlan(plan: ScopedReviewPairPlan): void {
+  if (plan.explicitPaidInCall) reviewPairPlansByPaid.set(plan.explicitPaidInCall, plan);
+  if (plan.explicitPaidTimestamps) reviewPairPlansByTimestamps.set(plan.explicitPaidTimestamps, plan);
+}
+
+function clearReviewPairPlan(explicitPaidInCall?: Map<string, number>, explicitPaidTimestamps?: Map<string, number[]>): void {
+  const byPaid = explicitPaidInCall ? reviewPairPlansByPaid.get(explicitPaidInCall) : undefined;
+  const byTimestamps = explicitPaidTimestamps ? reviewPairPlansByTimestamps.get(explicitPaidTimestamps) : undefined;
+  for (const plan of [byPaid, byTimestamps]) {
+    if (!plan) continue;
+    if (plan.explicitPaidInCall) reviewPairPlansByPaid.delete(plan.explicitPaidInCall);
+    if (plan.explicitPaidTimestamps) reviewPairPlansByTimestamps.delete(plan.explicitPaidTimestamps);
+  }
+  if (explicitPaidInCall) reviewPairPlansByPaid.delete(explicitPaidInCall);
+  if (explicitPaidTimestamps) reviewPairPlansByTimestamps.delete(explicitPaidTimestamps);
+}
+
+type FindingPayoutSlot = { kind: "draft"; draft: LedgerDraft } | { kind: "review"; index: number };
+
+/** Chronological pair-cap order: (atMs, subject, reviewId, reviewer), with invalid dates last. */
+function compareReviewCandidates(a: ReviewPayoutCandidate, b: ReviewPayoutCandidate): number {
+  const af = Number.isFinite(a.at);
+  const bf = Number.isFinite(b.at);
+  if (af !== bf) return af ? -1 : 1;
+  if (af && a.at !== b.at) return a.at - b.at;
+  return a.subject.localeCompare(b.subject)
+    || a.review.localeCompare(b.review)
+    || a.reviewer - b.reviewer
+    || a.event.localeCompare(b.event);
+}
+
+function sameNumber(a: number, b: number): boolean {
+  return Object.is(a, b) || (Number.isNaN(a) && Number.isNaN(b));
+}
+
+/** A zero-pay review row is not emitted and must not consume a paid pair-cap slot. */
+function isPayableReviewCandidate(cand: ReviewPayoutCandidate): boolean {
+  return cand.draft !== undefined && cand.draft.centipoints !== 0;
+}
+
+function sameReviewCandidate(a: ReviewPayoutCandidate, b: ReviewPayoutCandidate): boolean {
+  if (a.subject !== b.subject || a.review !== b.review || a.reviewer !== b.reviewer || a.linked !== b.linked || a.event !== b.event) {
+    return false;
+  }
+  if (!sameNumber(a.at, b.at)) return false;
+  if (a.authors.length !== b.authors.length || a.authors.some((x, i) => x !== b.authors[i])) return false;
+  const da = a.draft;
+  const db = b.draft;
+  if (da === undefined || db === undefined) return da === db;
+  return da.person === db.person && sameNumber(da.centipoints, db.centipoints) && da.event === db.event
+    && da.subject === db.subject && da.policy_version === db.policy_version && da.note === db.note;
+}
+
+function targetAuthorsOf(authors: number[]): number[] {
+  return authors.length > 0 ? authors : [0];
+}
+
+function recordPairPayout(store: PairCapStore, cand: ReviewPayoutCandidate): void {
+  for (const author of targetAuthorsOf(cand.authors)) {
+    const key = `${cand.reviewer}|${author}`;
+    store.inCall.set(key, (store.inCall.get(key) ?? 0) + 1);
+    if (store.timestamps && Number.isFinite(cand.at)) {
+      const list = store.timestamps.get(key);
+      if (list) list.push(cand.at);
+      else store.timestamps.set(key, [cand.at]);
+    }
+  }
+}
+
+function admitReviewCandidate(store: PairCapStore, history: PointsHistory, cand: ReviewPayoutCandidate, pairCap: number): boolean {
+  if (cand.linked) return false;
+  for (const author of targetAuthorsOf(cand.authors)) {
+    const key = `${cand.reviewer}|${author}`;
+    let inCallCount = store.inCall.get(key) ?? 0;
+    if (store.timestamps && Number.isFinite(cand.at)) {
+      const tsList = store.timestamps.get(key) ?? [];
+      const preSeeded = Math.max(0, inCallCount - tsList.length);
+      inCallCount = preSeeded + tsList.filter((t) => cand.at - t >= 0 && cand.at - t <= WINDOW_30D_MS).length;
+    }
+    const prior = (history.pairPaid?.(cand.reviewer, author) ?? 0) + inCallCount;
+    if (prior >= pairCap) return false;
+  }
+  recordPairPayout(store, cand);
+  return true;
+}
+
+function clonePairCapStore(store: PairCapStore): PairCapStore {
+  return {
+    inCall: new Map(store.inCall),
+    ...(store.timestamps ? { timestamps: new Map([...store.timestamps].map(([key, list]) => [key, [...list]] as const)) } : {}),
+  };
+}
+
+function admitReviewCandidates(candidates: ReviewPayoutCandidate[], store: PairCapStore, history: PointsHistory, pairCap: number): boolean[] {
+  const order = candidates.map((_, i) => i).sort((a, b) => compareReviewCandidates(candidates[a]!, candidates[b]!));
+  const admitted = Array.from({ length: candidates.length }, () => false);
+  for (const index of order) {
+    const cand = candidates[index]!;
+    if (!isPayableReviewCandidate(cand)) continue;
+    admitted[index] = admitReviewCandidate(store, history, cand, pairCap);
+  }
+  return admitted;
+}
+
+function materializeFindingSlots(slots: FindingPayoutSlot[], candidates: ReviewPayoutCandidate[], admitted: boolean[]): LedgerDraft[] {
+  const out: LedgerDraft[] = [];
+  for (const slot of slots) {
+    if (slot.kind === "draft") {
+      out.push(slot.draft);
+      continue;
+    }
+    if (!admitted[slot.index]) continue;
+    const draft = candidates[slot.index]?.draft;
+    if (draft) out.push(draft);
+  }
+  return out;
+}
+
+function collectFindingPayoutSlots(
+  bundle: FindingBundle,
+  outcome: FindingOutcome,
+  pp: PointsPolicy,
+  opts: FindingPointsOptions,
+  candidates: ReviewPayoutCandidate[],
+): FindingPayoutSlot[] {
   const f = bundle.finding.data;
   const v = pp.version;
-  const out: LedgerDraft[] = [];
+  const slots: FindingPayoutSlot[] = [];
   const authors = f.authors ?? [];
   const shares = finderShares(bundle);
   const sp = strataPolicy(opts.ctx.policy);
@@ -235,42 +508,44 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
       reviewCreatedById.set(r.data.id, r.data.created);
     }
   }
-  const paidTimestamps = opts.paidTimestamps;
   const h = opts.history ?? {};
   const isLinked = (reviewer: number) => {
     return authors.some((a) => h.linked?.(reviewer, a) === true);
   };
-  /** Whether a payout to `reviewer` is allowed within the sliding 30-day pair window; records against every co-author pair. */
-  const mayPay = (reviewer: number, reviewId?: string): string | undefined => {
-    if (isLinked(reviewer)) return "linked";
-    const targetAuthors = authors.length > 0 ? authors : [0];
-    const atIso = (reviewId ? reviewCreatedById.get(reviewId) : undefined) ?? f.created;
+  const addReview = (r: CountedReview, event: string, draft: LedgerDraft | undefined): number => {
+    const atIso = (r.id ? reviewCreatedById.get(r.id) : undefined) ?? f.created;
     const atMs = typeof atIso === "string" ? Date.parse(atIso) : NaN;
-    for (const author of targetAuthors) {
-      const key = `${reviewer}|${author}`;
-      let inCallCount = paidInCall.get(key) ?? 0;
-      if (paidTimestamps && Number.isFinite(atMs)) {
-        const tsList = paidTimestamps.get(key) ?? [];
-        const preSeeded = Math.max(0, inCallCount - tsList.length);
-        inCallCount = preSeeded + tsList.filter((t) => atMs - t >= 0 && atMs - t <= WINDOW_30D_MS).length;
-      }
-      const prior = (h.pairPaid?.(reviewer, author) ?? 0) + inCallCount;
-      if (prior >= pp.pair_cap_per_30d) return "pair-cap";
-    }
-    for (const author of targetAuthors) {
-      const key = `${reviewer}|${author}`;
-      paidInCall.set(key, (paidInCall.get(key) ?? 0) + 1);
-      if (paidTimestamps && Number.isFinite(atMs)) {
-        const list = paidTimestamps.get(key);
-        if (list) list.push(atMs);
-        else paidTimestamps.set(key, [atMs]);
-      }
-    }
-    return undefined;
+    const index = candidates.length;
+    candidates.push({
+      at: atMs,
+      subject: String(f.id),
+      review: String(r.id ?? ""),
+      reviewer: r.reviewer,
+      authors,
+      linked: isLinked(r.reviewer),
+      event,
+      ...(draft ? { draft } : {}),
+    });
+    return index;
   };
+  const pushDraft = (draft: LedgerDraft) => slots.push({ kind: "draft", draft });
+  const pushReview = (r: CountedReview, event: string, draft: LedgerDraft | undefined) => slots.push({ kind: "review", index: addReview(r, event, draft) });
   const counted = outcome.reviews.filter((r) => r.counted);
   const supporters = counted.filter((x) => x.verdict === "valid" || x.verdict === "valid-narrower");
-  const refuters = counted.filter((r) => r.verdict === "invalid" || r.verdict === "not-reproducible" || r.verdict === "out-of-scope");
+  const refuters = counted.filter((r) => r.verdict === "invalid" || r.verdict === "not-reproducible" || r.verdict === "out-of-scope" || r.verdict === "trivial");
+
+  // Only low and informational claims close without a penalty: a trivial observation claimed at medium or above is an
+  // overclaim and settles like any other refutation.
+  const trivialIsFree = outcome.refutation_kind === "trivial" && (f.claimed_severity === "informational" || f.claimed_severity === "low");
+
+  const trivialRefutation = () => {
+    // Non-punitive closure for non-actionable nits: 0 finder penalty, flat pair-capped review-matched pay for trivial voters.
+    const pay = pp.review_matched_trivial ?? 50;
+    if (pay <= 0) return;
+    for (const r of counted.filter((x) => x.verdict === "trivial")) {
+      pushReview(r, "review-matched", { person: r.reviewer, centipoints: pay, event: "review-matched", subject: f.id, policy_version: v, note: r.id });
+    }
+  };
 
   const refutation = (claimed: Severity) => {
     const refScale = pp.scale_refutation_penalty_by_mission ? Math.max(1, mMult) : 1;
@@ -280,13 +555,13 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
     // penalty to someone else.
     const submitter = f.authors?.[0];
     if (submitter !== undefined && penalty !== 0) {
-      out.push({ person: submitter, centipoints: penalty, event: "finding-refuted", subject: f.id, policy_version: v });
+      pushDraft({ person: submitter, centipoints: penalty, event: "finding-refuted", subject: f.id, policy_version: v });
     }
     const wrongAcceptPenalty = pp.review_mismatched_accept?.[claimed] ?? 0;
     let wrongAcceptTotal = 0;
     if (wrongAcceptPenalty < 0) {
       for (const r of supporters) {
-        out.push({ person: r.reviewer, centipoints: wrongAcceptPenalty, event: "review-mismatched", subject: f.id, policy_version: v, note: r.id });
+        pushDraft({ person: r.reviewer, centipoints: wrongAcceptPenalty, event: "review-mismatched", subject: f.id, policy_version: v, note: r.id });
         wrongAcceptTotal += wrongAcceptPenalty;
       }
     }
@@ -305,9 +580,10 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
     if (rs.length === 0 || pool <= 0) return;
     const parts = splitHalfEven(pool, rs.map(() => 1));
     rs.forEach((r, i) => {
-      const reason = mayPay(r.reviewer, r.id);
-      // Capped or linked shares are simply not paid: the pool is never redistributed, so the sum stays ≤ 0.
-      if (!reason) out.push({ person: r.reviewer, centipoints: parts[i] ?? 0, event, subject: f.id, policy_version: v, note: r.id });
+      const cp = parts[i] ?? 0;
+      if (cp === 0) return;
+      // Capped, linked or zero shares are simply not paid: the pool is never redistributed, so the sum stays ≤ 0.
+      pushReview(r, event, { person: r.reviewer, centipoints: cp, event, subject: f.id, policy_version: v, note: r.id });
     });
   };
 
@@ -343,7 +619,7 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
           }
           cp = roundHalfEven(baseCp * lowFindingDecayMultiplier(prior, pp));
         }
-        if (cp !== 0) out.push({ person, centipoints: cp, event: "finding-accepted", subject: f.id, policy_version: v });
+        if (cp !== 0) pushDraft({ person, centipoints: cp, event: "finding-accepted", subject: f.id, policy_version: v });
       });
       if (supporters.length > 0) {
         const poolMult = typeof pp.accept_review_pool_max_multiples === "number" && pp.accept_review_pool_max_multiples > 0
@@ -351,45 +627,62 @@ export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp
           : supporters.length;
         const reviewShares = splitHalfEven(poolMult * baseReviewAward, supporters.map(() => 1));
         supporters.forEach((r, i) => {
-          if (!mayPay(r.reviewer, r.id)) {
-            const calibrated = overclaimed && (r.verdict === "valid-narrower" || r.level === s);
-            const reviewAward = (reviewShares[i] ?? 0) + (calibrated ? calibBonus : 0);
-            if (reviewAward !== 0) {
-              out.push({ person: r.reviewer, centipoints: reviewAward, event: "review-matched", subject: f.id, policy_version: v, note: r.id });
-            }
-          }
+          const calibrated = overclaimed && (r.verdict === "valid-narrower" || r.level === s);
+          const reviewAward = (reviewShares[i] ?? 0) + (calibrated ? calibBonus : 0);
+          if (reviewAward === 0) return;
+          pushReview(r, "review-matched", { person: r.reviewer, centipoints: reviewAward, event: "review-matched", subject: f.id, policy_version: v, note: r.id });
         });
       }
       const wrongRefutePenalty = pp.review_mismatched_refute?.[s] ?? 0;
       if (wrongRefutePenalty < 0) {
         for (const r of refuters) {
-          out.push({ person: r.reviewer, centipoints: wrongRefutePenalty, event: "review-mismatched", subject: f.id, policy_version: v, note: r.id });
+          pushDraft({ person: r.reviewer, centipoints: wrongRefutePenalty, event: "review-mismatched", subject: f.id, policy_version: v, note: r.id });
         }
       }
       break;
     }
     case "refuted":
-      refutation(f.claimed_severity);
+      if (trivialIsFree) trivialRefutation();
+      else refutation(f.claimed_severity);
       break;
     case "withdrawn":
-      if (outcome.withdrawn_after_refutation) refutation(f.claimed_severity);
+      if (outcome.withdrawn_after_refutation) {
+        if (trivialIsFree) trivialRefutation();
+        else refutation(f.claimed_severity);
+      }
       break;
     case "duplicate": {
-      for (const r of counted.filter((x) => x.verdict === "duplicate-of" && x.duplicate_of === outcome.duplicate_of)) {
-        if (!mayPay(r.reviewer, r.id)) out.push({ person: r.reviewer, centipoints: pp.review_matched_duplicate, event: "review-matched", subject: f.id, policy_version: v, note: r.id });
+      const duplicateReviewAward = pp.review_matched_duplicate;
+      if (duplicateReviewAward !== 0) {
+        for (const r of counted.filter((x) => x.verdict === "duplicate-of" && x.duplicate_of === outcome.duplicate_of)) {
+          pushReview(r, "review-matched", { person: r.reviewer, centipoints: duplicateReviewAward, event: "review-matched", subject: f.id, policy_version: v, note: r.id });
+        }
       }
       const finder = authors[0];
       const corroborates = opts.canonicalReceivedAt !== undefined &&
         Math.abs(Date.parse(f.created) - Date.parse(opts.canonicalReceivedAt)) <= pp.corroboration_window_hours * 3_600_000;
       if (finder !== undefined && !corroborates && (h.duplicates30d?.(finder) ?? 0) >= pp.duplicate_free_count_30d) {
-        out.push({ person: finder, centipoints: pp.duplicate_spam_penalty, event: "finding-duplicate-spam", subject: f.id, policy_version: v });
+        pushDraft({ person: finder, centipoints: pp.duplicate_spam_penalty, event: "finding-duplicate-spam", subject: f.id, policy_version: v });
       }
       break;
     }
     default:
       break;
   }
-  return out;
+  return slots;
+}
+
+/**
+ * Ledger drafts for one decided finding (§9.2). Non-terminal states yield nothing (REQ-901).
+ * Pair cap and linked-people rules (REQ-909) apply to every review/refutation payout; the per-pair counts
+ * include payouts made earlier in the same call through `paidInCall`.
+ */
+export function findingPoints(bundle: FindingBundle, outcome: FindingOutcome, pp: PointsPolicy, opts: FindingPointsOptions, paidInCall = new Map<string, number>()): LedgerDraft[] {
+  const candidates: ReviewPayoutCandidate[] = [];
+  const slots = collectFindingPayoutSlots(bundle, outcome, pp, opts, candidates);
+  const store: PairCapStore = { inCall: paidInCall, ...(opts.paidTimestamps ? { timestamps: opts.paidTimestamps } : {}) };
+  const admitted = admitReviewCandidates(candidates, store, opts.history ?? {}, pp.pair_cap_per_30d);
+  return materializeFindingSlots(slots, candidates, admitted);
 }
 
 export interface DeliverableInput {
@@ -496,7 +789,7 @@ export const OBJECT_POINT_EVENTS: readonly string[] = [
 const HIGH_EFFORT_DELIVERABLE_RE = /^(TVS|ADP|EXP|DIG|TOP)-/;
 
 const OBJECT_SUPPORT = new Set(["valid", "valid-narrower"]);
-const OBJECT_REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope"]);
+const OBJECT_REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
 
 export interface MatchedObjectReview {
   subject: string;
@@ -637,6 +930,150 @@ export function rejectedObjects(repo: RepoContent, ctx: DeriveContext, sup: Read
 /** Nodes on `main` and the graveyard records that get object reviews: the objects whose reviews can be matched. */
 export function reviewedObjects(repo: RepoContent): RecordFile<CommonFrontMatter>[] {
   return [...repo.nodes, ...repo.graveyard.filter((g) => REVIEWED_GRAVEYARD_KINDS.includes(String(g.data.kind))) as RecordFile<CommonFrontMatter>[]];
+}
+
+interface ObjectReviewPlan {
+  candidates: ReviewPayoutCandidate[];
+  mismatchedDrafts: LedgerDraft[];
+  rejectedDrafts: LedgerDraft[];
+}
+
+/** Matched-object review payout candidates and the non-pair-capped object penalties, shared by `objectPoints` and settlement precomputation. */
+function objectReviewPlan(
+  repo: RepoContent,
+  ctx: DeriveContext,
+  pp: PointsPolicy,
+  history: PointsHistory,
+  shared: { sup?: ReadonlyMap<string, string[]>; sp?: ReturnType<typeof strataPolicy>; locusIndex?: LocusIndex } = {},
+): ObjectReviewPlan {
+  const sp = shared.sp ?? strataPolicy(ctx.policy);
+  const locusIndex = shared.locusIndex ?? buildLocusIndex(repo, sp);
+  const sup = shared.sup ?? supersessions(repo, ctx);
+  const recordById = new Map<string, RecordFile<CommonFrontMatter>>();
+  for (const n of repo.nodes) if (typeof n.data.id === "string") recordById.set(n.data.id, n);
+  for (const g of repo.graveyard) if (typeof g.data.id === "string") recordById.set(g.data.id, g as RecordFile<CommonFrontMatter>);
+  const classifyObj = (id: string): MissionClassification => {
+    const rec = recordById.get(id);
+    const d = (rec?.data ?? {}) as Record<string, unknown>;
+    return classifyRecordMission(
+      {
+        id,
+        targets: Array.isArray(d.targets) ? (d.targets as string[]) : undefined,
+        pins: Array.isArray(d.pins) ? (d.pins as PinRef[]) : undefined,
+        links: Array.isArray(d.links) ? (d.links as Link[]) : undefined,
+        subject: typeof d.subject === "string" ? d.subject : undefined,
+        title: typeof d.title === "string" ? d.title : undefined,
+        summary: typeof d.summary === "string" ? d.summary : undefined,
+        claim: typeof d.claim === "string" ? d.claim : undefined,
+        explicitStratum: typeof d.stratum === "string" && (STRATA as readonly string[]).includes(d.stratum) ? (d.stratum as Stratum) : undefined,
+      },
+      locusIndex,
+      sp,
+      pp,
+    );
+  };
+
+  const candidates: ReviewPayoutCandidate[] = [];
+  const addCandidate = (m: MatchedObjectReview, cp: number) => {
+    const rec = recordById.get(m.subject);
+    const authors = cleanAuthors(rec?.data.authors);
+    const linked = authors.some((a) => history.linked?.(m.reviewer, a) === true);
+    const atIso = m.at ?? (typeof rec?.data.created === "string" ? rec.data.created : undefined);
+    const atMs = typeof atIso === "string" ? Date.parse(atIso) : NaN;
+    candidates.push({
+      at: atMs,
+      subject: m.subject,
+      review: m.review,
+      reviewer: m.reviewer,
+      authors,
+      linked,
+      event: OBJECT_REVIEW_MATCHED_EVENT,
+      draft: { person: m.reviewer, centipoints: cp, event: OBJECT_REVIEW_MATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review },
+    });
+  };
+
+  // Compute rejected-object author penalties and mismatched-review penalties first so refutation bounties on each
+  // rejected object can be strictly zero-sum bounded by |authorPenalty| + |mismatchedSupporterPenalties| (points-10).
+  const rejectedPoolBySubject = new Map<string, number>();
+  const rejPen = pp.object_rejected_penalty;
+  const rejectedDrafts: LedgerDraft[] = [];
+  if (rejPen) {
+    for (const rej of rejectedObjects(repo, ctx, sup)) {
+      const basePen = HIGH_EFFORT_DELIVERABLE_RE.test(rej.subject)
+        ? (rejPen.deliverable ?? 0)
+        : rej.subject.startsWith("GRV-")
+          ? (rejPen.graveyard ?? 0)
+          : (rejPen.graph ?? 0);
+      const cls = classifyObj(rej.subject);
+      const penScale = pp.scale_refutation_penalty_by_mission ? Math.max(1, missionMultiplier(pp, cls.missionTier)) : 1;
+      const penalty = typeof basePen === "number" && basePen < 0 ? roundHalfEven(basePen * penScale) : 0;
+      let emittedAbs = 0;
+      // As for refuted findings: only the submitter (authors[0]) carries the penalty, never unconsenting co-authors.
+      const submitter = rej.authors[0];
+      if (penalty < 0 && submitter !== undefined) {
+        rejectedDrafts.push({ person: submitter, centipoints: penalty, event: OBJECT_REJECTED_EVENT, subject: rej.subject, policy_version: pp.version });
+        emittedAbs += Math.abs(penalty);
+      }
+      rejectedPoolBySubject.set(rej.subject, emittedAbs);
+    }
+  }
+
+  const mismatchObjPenalty = pp.review_mismatched_object ?? 0;
+  const baseObjReview = pp.review_matched_object ?? 0;
+  const mismatchedDrafts: LedgerDraft[] = [];
+  if (mismatchObjPenalty < 0 && baseObjReview > 0) {
+    for (const m of mismatchedObjectReviews(repo, ctx, sup)) {
+      mismatchedDrafts.push({ person: m.reviewer, centipoints: mismatchObjPenalty, event: OBJECT_REVIEW_MISMATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
+      if (m.outcome === "rejected" && rejPen) {
+        rejectedPoolBySubject.set(m.subject, (rejectedPoolBySubject.get(m.subject) ?? 0) + Math.abs(mismatchObjPenalty));
+      }
+    }
+  }
+
+  const delivObjReview = typeof pp.review_matched_deliverable === "number" && pp.review_matched_deliverable > 0
+    ? pp.review_matched_deliverable
+    : baseObjReview;
+  const baseObjRefute = typeof pp.review_matched_object_refute === "number" && pp.review_matched_object_refute > 0
+    ? pp.review_matched_object_refute
+    : baseObjReview;
+  const delivObjRefute = typeof pp.review_matched_deliverable_refute === "number" && pp.review_matched_deliverable_refute > 0
+    ? pp.review_matched_deliverable_refute
+    : (typeof pp.review_matched_object_refute === "number" && pp.review_matched_object_refute > 0 ? pp.review_matched_object_refute : delivObjReview);
+  if (baseObjReview > 0 || delivObjReview > 0 || baseObjRefute > 0 || delivObjRefute > 0) {
+    const matched = matchedObjectReviews(repo, ctx, sup);
+    const rejectedBySubject = new Map<string, MatchedObjectReview[]>();
+    for (const m of matched) {
+      if (m.outcome === "rejected") {
+        const list = rejectedBySubject.get(m.subject);
+        if (list) list.push(m);
+        else rejectedBySubject.set(m.subject, [m]);
+        continue;
+      }
+      const isDeliv = HIGH_EFFORT_DELIVERABLE_RE.test(m.subject);
+      const cp = baseObjReview === 0 && typeof pp.review_matched_deliverable !== "number"
+        ? 0
+        : (isDeliv ? delivObjReview : baseObjReview);
+      if (cp > 0) addCandidate(m, cp);
+    }
+    for (const [subject, refuters] of rejectedBySubject) {
+      const isDeliv = HIGH_EFFORT_DELIVERABLE_RE.test(subject);
+      const cls = classifyObj(subject);
+      const rawRefute = isDeliv ? delivObjRefute : baseObjRefute;
+      const perRefuter = baseObjReview === 0 && typeof pp.review_matched_object_refute !== "number"
+        ? 0
+        : roundHalfEven(rawRefute * Math.max(1, missionMultiplier(pp, cls.missionTier)));
+      if (perRefuter <= 0 || refuters.length === 0) continue;
+      const uncappedPool = refuters.length * perRefuter;
+      const pool = rejPen ? Math.min(rejectedPoolBySubject.get(subject) ?? 0, uncappedPool) : uncappedPool;
+      if (pool <= 0) continue;
+      const parts = splitHalfEven(pool, refuters.map(() => 1));
+      refuters.forEach((m, idx) => {
+        const cp = parts[idx] ?? 0;
+        if (cp > 0) addCandidate(m, cp);
+      });
+    }
+  }
+  return { candidates, mismatchedDrafts, rejectedDrafts };
 }
 
 export interface ObjectPointsFacts {
@@ -1052,126 +1489,49 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
   }
 
   const h = facts.history ?? {};
-  const paidInCall = facts.paidInCall ?? new Map<string, number>();
-  const paidTimestamps = facts.paidTimestamps ?? new Map<string, number[]>();
+  const explicitPaidInCall = facts.paidInCall;
+  const explicitPaidTimestamps = facts.paidTimestamps;
+  const paidInCall = explicitPaidInCall ?? new Map<string, number>();
+  const paidTimestamps = explicitPaidTimestamps ?? new Map<string, number[]>();
   const pairCap = typeof pp.pair_cap_per_30d === "number" ? pp.pair_cap_per_30d : Number.MAX_SAFE_INTEGER;
-  const mayPayObjectReview = (reviewer: number, subjectId: string, reviewAt?: string): boolean => {
-    const rec = recordById.get(subjectId);
-    const authors = cleanAuthors(rec?.data.authors);
-    if (authors.some((a) => h.linked?.(reviewer, a) === true)) return false;
-    const targetAuthors = authors.length > 0 ? authors : [0];
-    const atIso = reviewAt ?? (typeof rec?.data.created === "string" ? rec.data.created : undefined);
-    const atMs = typeof atIso === "string" ? Date.parse(atIso) : NaN;
-    for (const author of targetAuthors) {
-      const key = `${reviewer}|${author}`;
-      let inCallCount = paidInCall.get(key) ?? 0;
-      if (Number.isFinite(atMs)) {
-        const tsList = paidTimestamps.get(key) ?? [];
-        const preSeeded = Math.max(0, inCallCount - tsList.length);
-        inCallCount = preSeeded + tsList.filter((t) => atMs - t >= 0 && atMs - t <= WINDOW_30D_MS).length;
-      }
-      const prior = (h.pairPaid?.(reviewer, author) ?? 0) + inCallCount;
-      if (prior >= pairCap) return false;
+  const plan = objectReviewPlan(repo, ctx, pp, h, { sup, sp, locusIndex });
+  const store: PairCapStore = { inCall: paidInCall, timestamps: paidTimestamps };
+  const scoped = getReviewPairPlan(explicitPaidInCall, explicitPaidTimestamps);
+  if (scoped) {
+    if (!sameNumber(scoped.pairCap, pairCap)
+      || !sameHistorySnapshot(h, scoped.history)
+      || !samePairCapSnapshot(snapshotExplicitPaid(explicitPaidInCall, explicitPaidTimestamps), scoped.paidSnapshot)
+      || scoped.objectCandidates.length !== plan.candidates.length
+      || !scoped.objectCandidates.every((cand, i) => sameReviewCandidate(cand, plan.candidates[i]!))) {
+      throw new Error("review pair cap plan scope mismatch");
     }
-    for (const author of targetAuthors) {
-      const key = `${reviewer}|${author}`;
-      paidInCall.set(key, (paidInCall.get(key) ?? 0) + 1);
-      if (Number.isFinite(atMs)) {
-        const list = paidTimestamps.get(key);
-        if (list) list.push(atMs);
-        else paidTimestamps.set(key, [atMs]);
-      }
-    }
-    return true;
-  };
-
-  // Compute rejected-object author penalties and mismatched-review penalties first so refutation bounties on each
-  // rejected object can be strictly zero-sum bounded by |authorPenalty| + |mismatchedSupporterPenalties| (points-10).
-  const rejectedPoolBySubject = new Map<string, number>();
-  const rejPen = pp.object_rejected_penalty;
-  const rejectedDrafts: LedgerDraft[] = [];
-  if (rejPen) {
-    for (const rej of rejectedObjects(repo, ctx, sup)) {
-      const basePen = HIGH_EFFORT_DELIVERABLE_RE.test(rej.subject)
-        ? (rejPen.deliverable ?? 0)
-        : rej.subject.startsWith("GRV-")
-          ? (rejPen.graveyard ?? 0)
-          : (rejPen.graph ?? 0);
-      const cls = objectClass.get(rej.subject) ?? classifyObj(rej.subject);
-      const penScale = pp.scale_refutation_penalty_by_mission ? Math.max(1, missionMultiplier(pp, cls.missionTier)) : 1;
-      const penalty = typeof basePen === "number" && basePen < 0 ? roundHalfEven(basePen * penScale) : 0;
-      let emittedAbs = 0;
-      // As for refuted findings: only the submitter (authors[0]) carries the penalty, never unconsenting co-authors.
-      const submitter = rej.authors[0];
-      if (penalty < 0 && submitter !== undefined) {
-        rejectedDrafts.push({ person: submitter, centipoints: penalty, event: OBJECT_REJECTED_EVENT, subject: rej.subject, policy_version: pp.version });
-        emittedAbs += Math.abs(penalty);
-      }
-      rejectedPoolBySubject.set(rej.subject, emittedAbs);
-    }
-  }
-
-  const mismatchObjPenalty = pp.review_mismatched_object ?? 0;
-  const baseObjReview = pp.review_matched_object ?? 0;
-  const mismatchedDrafts: LedgerDraft[] = [];
-  if (mismatchObjPenalty < 0 && baseObjReview > 0) {
-    for (const m of mismatchedObjectReviews(repo, ctx, sup)) {
-      mismatchedDrafts.push({ person: m.reviewer, centipoints: mismatchObjPenalty, event: OBJECT_REVIEW_MISMATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
-      if (m.outcome === "rejected" && rejPen) {
-        rejectedPoolBySubject.set(m.subject, (rejectedPoolBySubject.get(m.subject) ?? 0) + Math.abs(mismatchObjPenalty));
-      }
-    }
-  }
-
-  const delivObjReview = typeof pp.review_matched_deliverable === "number" && pp.review_matched_deliverable > 0
-    ? pp.review_matched_deliverable
-    : baseObjReview;
-  const baseObjRefute = typeof pp.review_matched_object_refute === "number" && pp.review_matched_object_refute > 0
-    ? pp.review_matched_object_refute
-    : baseObjReview;
-  const delivObjRefute = typeof pp.review_matched_deliverable_refute === "number" && pp.review_matched_deliverable_refute > 0
-    ? pp.review_matched_deliverable_refute
-    : (typeof pp.review_matched_object_refute === "number" && pp.review_matched_object_refute > 0 ? pp.review_matched_object_refute : delivObjReview);
-  if (baseObjReview > 0 || delivObjReview > 0 || baseObjRefute > 0 || delivObjRefute > 0) {
-    const matched = matchedObjectReviews(repo, ctx, sup);
-    const rejectedBySubject = new Map<string, MatchedObjectReview[]>();
-    for (const m of matched) {
-      if (m.outcome === "rejected") {
-        const list = rejectedBySubject.get(m.subject);
-        if (list) list.push(m);
-        else rejectedBySubject.set(m.subject, [m]);
-        continue;
-      }
-      const isDeliv = HIGH_EFFORT_DELIVERABLE_RE.test(m.subject);
-      const cp = baseObjReview === 0 && typeof pp.review_matched_deliverable !== "number"
-        ? 0
-        : (isDeliv ? delivObjReview : baseObjReview);
-      if (cp > 0 && mayPayObjectReview(m.reviewer, m.subject, m.at)) {
-        out.push({ person: m.reviewer, centipoints: cp, event: OBJECT_REVIEW_MATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
-      }
-    }
-    for (const [subject, refuters] of rejectedBySubject) {
-      const isDeliv = HIGH_EFFORT_DELIVERABLE_RE.test(subject);
-      const cls = objectClass.get(subject) ?? classifyObj(subject);
-      const rawRefute = isDeliv ? delivObjRefute : baseObjRefute;
-      const perRefuter = baseObjReview === 0 && typeof pp.review_matched_object_refute !== "number"
-        ? 0
-        : roundHalfEven(rawRefute * Math.max(1, missionMultiplier(pp, cls.missionTier)));
-      if (perRefuter <= 0 || refuters.length === 0) continue;
-      const uncappedPool = refuters.length * perRefuter;
-      const pool = rejPen ? Math.min(rejectedPoolBySubject.get(subject) ?? 0, uncappedPool) : uncappedPool;
-      if (pool <= 0) continue;
-      const parts = splitHalfEven(pool, refuters.map(() => 1));
-      refuters.forEach((m, idx) => {
-        const cp = parts[idx] ?? 0;
-        if (cp > 0 && mayPayObjectReview(m.reviewer, m.subject, m.at)) {
-          out.push({ person: m.reviewer, centipoints: cp, event: OBJECT_REVIEW_MATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
-        }
+    if (!scoped.applied) {
+      plan.candidates.forEach((cand, i) => {
+        if (!scoped.objectAdmitted[i]) return;
+        recordPairPayout(store, cand);
+        if (cand.draft) out.push(cand.draft);
       });
+      scoped.applied = true;
+      scoped.paidSnapshot = snapshotExplicitPaid(explicitPaidInCall, explicitPaidTimestamps);
     }
+  } else {
+    const admitted = admitReviewCandidates(plan.candidates, store, h, pairCap);
+    plan.candidates.forEach((cand, i) => {
+      if (admitted[i] && cand.draft) out.push(cand.draft);
+    });
+    setReviewPairPlan({
+      explicitPaidInCall,
+      explicitPaidTimestamps,
+      pairCap,
+      history: snapshotHistory(h, plan.candidates),
+      paidSnapshot: snapshotExplicitPaid(explicitPaidInCall, explicitPaidTimestamps),
+      objectCandidates: plan.candidates,
+      objectAdmitted: admitted,
+      applied: true,
+    });
   }
 
-  out.push(...mismatchedDrafts, ...rejectedDrafts);
+  out.push(...plan.mismatchedDrafts, ...plan.rejectedDrafts);
 
   out.push(...bugCreditPoints(repo.governance?.bug_credits ?? [], pp, repo.governance?.trusted_reporters));
 
@@ -1257,12 +1617,15 @@ export function pointsForOutcomes(
   outcomes: FindingOutcome[],
   pp: PointsPolicy,
   opts: Omit<FindingPointsOptions, "canonicalReceivedAt">,
-  paid = new Map<string, number>(),
+  paid?: Map<string, number>,
 ): LedgerDraft[] {
   const byId = new Map(bundles.map((b) => [b.finding.data.id, b]));
   const sp = strataPolicy(opts.ctx.policy);
   const locusIndex = opts.locusIndex ?? (opts.repo ? buildLocusIndex(opts.repo, sp) : undefined);
   const priorLowByAuthorAnchor = opts.priorLowByAuthorAnchor ?? new Map<string, number>();
+  const explicitPaidInCall = paid;
+  const explicitPaidTimestamps = opts.paidTimestamps;
+  const paidInCall = paid ?? new Map<string, number>();
   const paidTimestamps = opts.paidTimestamps ?? new Map<string, number[]>();
   const dupTimestampsByPerson = new Map<number, number[]>();
   const ordered = [...outcomes].sort((a, b) => {
@@ -1270,7 +1633,8 @@ export function pointsForOutcomes(
     const bb = byId.get(b.id)?.finding.data;
     return String(ba?.created ?? "").localeCompare(String(bb?.created ?? "")) || a.id.localeCompare(b.id);
   });
-  const out: LedgerDraft[] = [];
+  const candidates: ReviewPayoutCandidate[] = [];
+  const findingSlots: FindingPayoutSlot[][] = [];
   for (const o of ordered) {
     const b = byId.get(o.id);
     if (!b) continue;
@@ -1288,7 +1652,7 @@ export function pointsForOutcomes(
         return base + recent;
       },
     };
-    out.push(...findingPoints(b, o, pp, { ...opts, history, locusIndex, priorLowByAuthorAnchor, paidTimestamps, canonicalReceivedAt: canon }, paid));
+    findingSlots.push(collectFindingPayoutSlots(b, o, pp, { ...opts, history, locusIndex, priorLowByAuthorAnchor, paidTimestamps, canonicalReceivedAt: canon }, candidates));
     if (o.state === "duplicate") {
       const finder = f.authors?.[0];
       const corroborates = canon !== undefined &&
@@ -1301,6 +1665,36 @@ export function pointsForOutcomes(
       }
     }
   }
+  const findingCount = candidates.length;
+  let objectCandidates: ReviewPayoutCandidate[] | undefined;
+  if (opts.repo) {
+    const plan = objectReviewPlan(opts.repo, opts.ctx as DeriveContext, pp, opts.history ?? {}, { sp, locusIndex });
+    objectCandidates = plan.candidates;
+    for (const cand of plan.candidates) candidates.push(cand);
+  }
+  const pairCap = typeof pp.pair_cap_per_30d === "number" ? pp.pair_cap_per_30d : Number.MAX_SAFE_INTEGER;
+  const store: PairCapStore = { inCall: paidInCall, timestamps: paidTimestamps };
+  const working = clonePairCapStore(store);
+  const admitted = admitReviewCandidates(candidates, working, opts.history ?? {}, pairCap);
+  for (let i = 0; i < findingCount; i++) {
+    if (admitted[i]) recordPairPayout(store, candidates[i]!);
+  }
+  if (objectCandidates) {
+    setReviewPairPlan({
+      explicitPaidInCall,
+      explicitPaidTimestamps,
+      pairCap,
+      history: snapshotHistory(opts.history ?? {}, candidates),
+      paidSnapshot: snapshotExplicitPaid(explicitPaidInCall, explicitPaidTimestamps),
+      objectCandidates,
+      objectAdmitted: candidates.slice(findingCount).map((_, i) => admitted[findingCount + i] === true),
+      applied: false,
+    });
+  } else {
+    clearReviewPairPlan(explicitPaidInCall, explicitPaidTimestamps);
+  }
+  const out: LedgerDraft[] = [];
+  findingSlots.forEach((slots) => out.push(...materializeFindingSlots(slots, candidates, admitted)));
   return out;
 }
 

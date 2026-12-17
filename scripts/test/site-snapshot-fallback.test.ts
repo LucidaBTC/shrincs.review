@@ -71,11 +71,27 @@ describe("snapshot shape check", () => {
     expect(snapshotProblems({ ...rest, schema: "x" }, ctx, now)).toEqual([expect.stringMatching(/schema/), "status is missing", "people is missing"]);
     expect(snapshotProblems({ ...fresh, generated_at: "yesterday" }, ctx, now)).toEqual(["generated_at is missing or not a time"]);
   });
+  it("accepts legacy absence, empty and valid review_recorded_at maps and rejects malformed ones", () => {
+    expect(snapshotProblems(fresh, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: {} }, ctx, now)).toEqual([]);
+    expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": "2026-12-15T14:00:00Z" } }, ctx, now)).toEqual([]);
+    for (const bad of [[], null, "REV-000912", 1]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: bad }, ctx, now)).toEqual(["review_recorded_at is not an object"]);
+    }
+    for (const bad of ["2026-12-15", "2026-12-15T14:00:00", "yesterday", 14, null]) {
+      expect(snapshotProblems({ ...fresh, review_recorded_at: { "REV-000912": bad } }, ctx, now)).toEqual([
+        expect.stringContaining("REV-000912"),
+      ]);
+    }
+  });
   it("requires tasks and people once the project has any", () => {
     expect(snapshotProblems({ ...fresh, tasks: [] }, ctx, now)).toEqual(["tasks is empty but the project has tasks"]);
     expect(snapshotProblems({ ...fresh, tasks: [] }, { contentHasTasks: false, previous: { tasks: 3, people: 0 } }, now)).toHaveLength(1);
-    const blank = { ...fresh, tasks: [], people: [], ledger: [], leases: [] };
+    const blank = { ...fresh, tasks: [], people: [], ledger: [], leases: [], ledger_entry_count: 0, ledger_max_seq: null };
     expect(snapshotProblems(blank, { contentHasTasks: false }, now)).toEqual([]);
+    expect(snapshotProblems({ ...blank, ledger_entry_count: 2 }, { contentHasTasks: false }, now)).toEqual(["ledger_entry_count does not match ledger"]);
+    expect(snapshotProblems({ ...blank, ledger_max_seq: 9 }, { contentHasTasks: false }, now)).toEqual(["ledger_max_seq does not match ledger"]);
+    expect(snapshotProblems({ ...blank, ledger_entry_count: "many" }, { contentHasTasks: false }, now)).toEqual(["ledger_entry_count is not a count"]);
     expect(snapshotProblems({ ...blank, ledger: [{}] }, { contentHasTasks: false }, now)).toEqual(["people is empty but the project has people"]);
     expect(snapshotProblems(blank, { contentHasTasks: false, previous: { tasks: 0, people: 2 } }, now)).toEqual(["people is empty but the project has people"]);
   });
@@ -127,7 +143,7 @@ describe("resolveSnapshot", () => {
     const dir = mkdtempSync(join(tmpdir(), "snapshot-bootstrap-"));
     try {
       for (const path of [
-        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts",
+        "scripts/ops/site-snapshot-source.ts", "checker/src/model.ts", "checker/src/snapshot.ts",
         ...["handler", "attestation", "der", "untar"].map((name) => `infra/lambdas/site-deployer/${name}.ts`),
       ]) cpSync(join(import.meta.dirname, "../..", path), join(dir, path));
       const args = input({ lastGood: noLastGood });
@@ -213,12 +229,10 @@ describe("resolveSnapshot", () => {
     }
   });
   it("accepts an actual API snapshot before the first points have posted", async () => {
-    const { makeEnv } = await import("../../api/test/helpers.ts");
-    const { buildSnapshot } = await import("../../api/src/snapshot.ts");
-    const env = makeEnv();
-    const snapshot = buildSnapshot(env.ctx);
+    const { NOW, recordedSnapshot } = await import("../../infra/lambdas/test/recorded-task-api.ts");
+    const snapshot = recordedSnapshot();
     expect(snapshot.ledger).toEqual([]);
-    expect(snapshotProblems(snapshot, { contentHasTasks: true }, env.clock.now().getTime())).toEqual([]);
+    expect(snapshotProblems(snapshot, { contentHasTasks: true }, NOW.getTime())).toEqual([]);
   });
   it("fetch fails with a last good snapshot: stale build with a warning and the older time", async () => {
     const d = deps([new Error("HTTP 404")]);

@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import { isWaitOnlyDecision } from "../../lambdas/hygiene/gate.ts";
 import { buildBatch, type Batch, type Candidate, type DroppedEntry } from "./batch.ts";
 import { evaluate, GATE_APP, GATE_CHECK, OPEN_PRS_QUERY, pullsByNumberQuery, type GqlPull, type Verdict } from "./candidates.ts";
 import { failingRecordPaths, failureLine, type CheckOutcome } from "./checks.ts";
@@ -466,33 +467,49 @@ export const layer = Layer.effect(
 
     const confirmGates = Effect.fn("Train.confirmGates")(function* (cands: readonly Candidate[], report: CycleReport) {
       const st = yield* Ref.get(stRef);
+      type GateOutcome =
+        | { readonly kind: "ok"; readonly candidate: Candidate; readonly confirmKey?: string }
+        | { readonly kind: "unconfirmed"; readonly number: number }
+        | { readonly kind: "rejected"; readonly number: number };
+
+      const outcomes = yield* Effect.forEach(
+        cands,
+        (c) => {
+          const v = st.eligible.get(c.number);
+          const key = `${c.headOid}@${v?.gateAt ?? ""}`;
+          if (!v?.gateUnverified || st.confirmedGates.has(key)) {
+            return Effect.succeed<GateOutcome>({ kind: "ok", candidate: c });
+          }
+          return gh.rest<{
+            check_runs: { id: number; status: string; conclusion: string | null; external_id: string | null; app: { slug: string } | null }[];
+          }>(`/repos/${cfg.owner}/${cfg.name}/commits/${c.headOid}/check-runs?check_name=${GATE_CHECK}&filter=latest&per_page=100`).pipe(
+            Effect.map((res): GateOutcome => {
+              const runs = res.check_runs;
+              const gate = runs.filter((x) => x.app?.slug === GATE_APP).sort((a, b) => b.id - a.id)[0];
+              const newestAny = [...runs].sort((a, b) => b.id - a.id)[0];
+              if (gate && gate === newestAny && gate.status === "completed" && gate.conclusion === "success" && gate.external_id === `pr:${c.number}`) {
+                return { kind: "ok", candidate: c, confirmKey: key };
+              }
+              return { kind: "rejected", number: c.number };
+            }),
+            Effect.catchTag(["TrainGitHub.HttpError", "TrainGitHub.TransportError"], () =>
+              Effect.succeed<GateOutcome>({ kind: "unconfirmed", number: c.number }),
+            ),
+          );
+        },
+        { concurrency: 8 },
+      );
+
       const out: Candidate[] = [];
-      for (const c of cands) {
-        const v = st.eligible.get(c.number);
-        const key = `${c.headOid}@${v?.gateAt ?? ""}`;
-        if (!v?.gateUnverified || st.confirmedGates.has(key)) {
-          out.push(c);
-          continue;
-        }
-        const res = yield* gh.rest<{
-          check_runs: { id: number; status: string; conclusion: string | null; external_id: string | null; app: { slug: string } | null }[];
-        }>(`/repos/${cfg.owner}/${cfg.name}/commits/${c.headOid}/check-runs?check_name=${GATE_CHECK}&filter=latest&per_page=100`).pipe(
-          Effect.map(Option.some),
-          Effect.catchTag(["TrainGitHub.HttpError", "TrainGitHub.TransportError"], () => Effect.succeed(Option.none())),
-        );
-        if (Option.isNone(res)) {
-          yield* park(c.number, "gate-unconfirmed", true);
-          continue;
-        }
-        const runs = res.value.check_runs;
-        const gate = runs.filter((x) => x.app?.slug === GATE_APP).sort((a, b) => b.id - a.id)[0];
-        const newestAny = [...runs].sort((a, b) => b.id - a.id)[0];
-        if (gate && gate === newestAny && gate.status === "completed" && gate.conclusion === "success" && gate.external_id === `pr:${c.number}`) {
-          st.confirmedGates.add(key);
-          out.push(c);
+      for (const r of outcomes) {
+        if (r.kind === "ok") {
+          if (r.confirmKey) st.confirmedGates.add(r.confirmKey);
+          out.push(r.candidate);
+        } else if (r.kind === "unconfirmed") {
+          yield* park(r.number, "gate-unconfirmed", true);
         } else {
-          yield* park(c.number, "gate-not-from-bot");
-          (report.gateRejected ??= []).push(c.number);
+          yield* park(r.number, "gate-not-from-bot");
+          (report.gateRejected ??= []).push(r.number);
         }
       }
       return out;
@@ -518,7 +535,7 @@ export const layer = Layer.effect(
           `Pull request #${n} conflicted with \`${cfg.base}\` during merge-train integration and was automatically closed so it does not hold up your open-PR limit or attention queue. Any active lease and reserved IDs remain intact.`,
           "",
           "**How to resubmit:**",
-          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and push to your branch (either \`git push --force-with-lease\` on a fork or push a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers).`,
+          `1. Rebase your branch onto \`origin/${cfg.base}\`, resolve the conflict, verify \`bun run validate\` locally, and squash onto one commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (on a fork amend and \`git push --force-with-lease\`; protocol §6.2 requires exactly one commit, so do not add a fixup commit).`,
           `2. Open a new pull request from the updated branch and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`). (GitHub does not allow non-collaborators to reopen bot-closed pull requests.)`,
         ].join("\n");
       }
@@ -539,7 +556,7 @@ export const layer = Layer.effect(
         "",
         "**How to resubmit:**",
         `1. Pull the latest \`origin/${cfg.base}\` and run \`bun run validate\` locally to reproduce and fix the issue (e.g., citing prior records or fixing schema/link errors).`,
-        `2. Push your fix to your branch (either a fixup commit carrying \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers, or \`git commit --amend && git push --force-with-lease\` on a fork), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
+        `2. Squash your fix into one commit with \`Agent:\`, \`Task:\`, and \`Signed-off-by:\` trailers (protocol §6.2 requires exactly one commit: on a fork run \`git commit --amend && git push --force-with-lease\`; do not add a fixup commit), open a new pull request, and link it to your lease (\`POST /api/v1/leases/<id>/submissions\`).`,
       ].join("\n");
     };
 
@@ -608,6 +625,7 @@ export const layer = Layer.effect(
       // 2026-12-15 one such PR (34115) stopped the train for over an hour. Fetch the others; the batch build drops a
       // PR whose head the mirror does not have. git names one missing ref per run, hence the loop.
       let wanted = prs;
+      const missingHeads: number[] = [];
       for (;;) {
         const refspecs = [
           `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`,
@@ -621,23 +639,41 @@ export const layer = Layer.effect(
           }),
         );
         if (missing === undefined) break;
+        missingHeads.push(missing);
         wanted = wanted.filter((n) => n !== missing);
+        // `--prune` on the remaining refspecs does not remove a ref dropped from the fetch list. Clear it, or a later
+        // cycle would read this stale head before a newly fetched merge ref.
+        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/head`]);
+      }
+      // When GitHub omits refs/pull/<n>/head, also fetch its test merge ref from origin; the batch build uses it only
+      // if its second parent is the exact gated head. A missing merge ref must not fail the fetch for the rest either.
+      let mergeWanted = missingHeads;
+      while (mergeWanted.length > 0) {
+        const refspecs = mergeWanted.map((n) => `+refs/pull/${n}/merge:refs/pull/${n}/merge`);
+        const missing = yield* git.run(["fetch", "--quiet", "--no-tags", "--prune", "origin", ...refspecs], { env: gitEnv }).pipe(
+          Effect.as(undefined),
+          Effect.catchTag("TrainGit.CommandError", (e) => {
+            const n = Number(/couldn't find remote ref refs\/pull\/(\d+)\/merge/.exec(e.stderr)?.[1]);
+            return mergeWanted.includes(n) ? Effect.succeed(n) : Effect.fail(e);
+          }),
+        );
+        if (missing === undefined) break;
+        mergeWanted = mergeWanted.filter((n) => n !== missing);
+        // Same for a merge ref that has disappeared remotely: never leave an earlier fetch behind for the fallback.
+        yield* git.run(["update-ref", "-d", `refs/pull/${missing}/merge`]);
       }
       return yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(
         Effect.provideService(TrainGit.Service, git),
       );
     });
 
-    const addedPaths = Effect.fn("Train.addedPaths")(function* (batch: Batch) {
+    const addedPaths = (batch: Batch): Map<string, number> => {
       const out = new Map<string, number>();
-      let prev = batch.base;
       for (const e of batch.entries) {
-        const names = (yield* git.run(["diff", "--name-only", "-z", prev, e.commit])).stdout.split("\0").filter(Boolean);
-        for (const n of names) out.set(n, e.number);
-        prev = e.commit;
+        for (const n of e.paths) out.set(n, e.number);
       }
       return out;
-    });
+    };
 
     const buildChecked = Effect.fn("Train.buildChecked")(function* (
       base: string,
@@ -664,7 +700,7 @@ export const layer = Layer.effect(
         report.checks = result.steps.map((s) => ({ name: s.name, ok: s.ok, ms: s.ms }));
         if (result.ok) return Option.some(batch);
         report.rebuilds++;
-        const added = yield* addedPaths(batch);
+        const added = addedPaths(batch);
         const failedSteps = result.steps.filter((x) => !x.ok);
         (report.failures ??= []).push(...failedSteps.map((x) => `${x.name}: ${failureLine(x)}`));
         const named = new Map<number, string>();
@@ -807,8 +843,14 @@ export const layer = Layer.effect(
           `train-${batch.tip.slice(0, 12)}`,
         );
         ms.verdict = (yield* Clock.currentTimeMillis) - t;
-        const failed = batch.entries.filter((e) => v.get(e.number)?.conclusion === "failure").map((e) => e.number);
-        const unavailable = batch.entries.filter((e) => !v.has(e.number) || v.get(e.number)!.conclusion === "unavailable").map((e) => e.number);
+        const failed = batch.entries.filter((e) => {
+          const verdict = v.get(e.number);
+          return verdict?.conclusion === "failure" && !isWaitOnlyDecision(verdict);
+        }).map((e) => e.number);
+        const unavailable = batch.entries.filter((e) => {
+          const verdict = v.get(e.number);
+          return !verdict || verdict.conclusion === "unavailable" || isWaitOnlyDecision(verdict);
+        }).map((e) => e.number);
         if (failed.length || unavailable.length) {
           b.verdict = { failed, unavailable };
           for (const n of failed) {
@@ -855,31 +897,64 @@ export const layer = Layer.effect(
 
       t = yield* Clock.currentTimeMillis;
       if (cfg.mode === "live") {
-        // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
-        const okAnc = yield* TrainGit.isAncestor(base, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
-        if (!okAnc) {
-          return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
+        let currentBase = base;
+        let pushedAt = 0;
+        for (let pushAttempt = 0; pushAttempt < 3; pushAttempt++) {
+          // Verify fast-forward ancestry before pushing: Ruleset M refuses anything else, and a moved main makes push fail safely.
+          const okAnc = yield* TrainGit.isAncestor(currentBase, batch.tip).pipe(Effect.provideService(TrainGit.Service, git));
+          if (!okAnc) {
+            return yield* new TrainInvariantError({ message: "batch tip does not descend from base" });
+          }
+          const gitEnv = yield* gh.gitEnv();
+          // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
+          // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
+          // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
+          // already-pushed PRs before GitHub closes them.
+          const pushResult = yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
+              const nowMs = yield* Clock.currentTimeMillis;
+              for (const e of batch.entries) {
+                st.pushed.set(e.number, { head: e.headOid, at: nowMs });
+                st.batchedAt.push(nowMs);
+              }
+              return nowMs;
+            }),
+          ).pipe(
+            Effect.map((nowMs) => ({ ok: true as const, nowMs })),
+            Effect.catchTag("TrainGit.CommandError", (e) => {
+              const isNonFastForward = /non-fast-forward|fetch first|\[rejected\]/i.test(`${e.message}\n${e.stderr}`);
+              if (!isNonFastForward || pushAttempt >= 2) return Effect.fail(e);
+              return Effect.succeed({ ok: false as const, err: e });
+            }),
+          );
+          if (pushResult.ok) {
+            pushedAt = pushResult.nowMs;
+            break;
+          }
+          // `main` moved while this batch was building/checking: fetch the new tip and replay the already-verified
+          // entries onto it immediately instead of dropping the batch and sleeping 60 s.
+          const ft = yield* Clock.currentTimeMillis;
+          yield* git.run(["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${cfg.base}:refs/heads/${cfg.base}`], { env: gitEnv });
+          const newBase = yield* TrainGit.revParse(`refs/heads/${cfg.base}`).pipe(Effect.provideService(TrainGit.Service, git));
+          ms.fetch += (yield* Clock.currentTimeMillis) - ft;
+          if (newBase === currentBase) return yield* Effect.fail(pushResult.err);
+          const replayCands = batch.entries
+            .map((e) => confirmed.find((c) => c.number === e.number))
+            .filter((c): c is Candidate => c !== undefined);
+          const rebuiltOpt = yield* buildChecked(newBase, replayCands, when, b, ms);
+          if (Option.isNone(rebuiltOpt)) return yield* finish();
+          currentBase = newBase;
+          batch = rebuiltOpt.value;
+          b.base = newBase;
+          b.tip = batch.tip;
+          b.prs = batch.entries.map((e) => e.number);
+          b.rebuilds++;
         }
-        const gitEnv = yield* gh.gitEnv();
-        // The push and the in-memory pushed/batched record form one uninterruptible step: losing the writer lock (the
-        // host races the cycle against its lease heartbeat) or a shutdown stops the cycle before the push, never
-        // halfway through it, and a DynamoDB failure or shutdown after it cannot make the next cycle re-pick
-        // already-pushed PRs before GitHub closes them.
-        const at = yield* Effect.uninterruptible(
-          Effect.gen(function* () {
-            yield* git.run(["push", "--quiet", "--porcelain", "origin", `${batch.tip}:refs/heads/${cfg.base}`], { env: gitEnv });
-            const nowMs = yield* Clock.currentTimeMillis;
-            for (const e of batch.entries) {
-              st.pushed.set(e.number, { head: e.headOid, at: nowMs });
-              st.batchedAt.push(nowMs);
-            }
-            return nowMs;
-          }),
-        );
         for (const e of batch.entries) {
           yield* stateSink.prState(e.number, "merged", { commit: e.commit, tip: batch.tip });
         }
-        ms.push = at - t;
+        ms.push = pushedAt - t;
       } else {
         for (const e of batch.entries) {
           yield* park(e.number, "would-merge");

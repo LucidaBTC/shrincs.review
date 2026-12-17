@@ -5,7 +5,7 @@
 //      Uses bounded async stat() with a 2 s racy-mtime/ctime guard; symlinks always bypass L1.
 //   L2 (shared across all worktrees): (content_sha, rel_path, kind, context_sha) -> (parse_error, issues_json, compact_json)
 //      Keyed by full 32-byte SHA-256 of file bytes + context_sha (schema version, runtime/yaml versions, all
-//      checker/src/*.ts, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
+//      checker/src/*.ts, pin-citations.json, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
 //
 // Cross-record checks (links, cycles, required links, follow-ups, governance, throughput, baseline/CURRENT,
 // --implementer-context, UTC-date activeException) ALWAYS run live over the full compacted set.
@@ -43,11 +43,10 @@ import { nodeKindOf, type RecordKind } from "./schema.ts";
 import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
-const CACHE_SCHEMA_VERSION = "v3";
-const IO_CONCURRENCY = 64;
-const UNCACHED_CHUNK = 128;
+const CACHE_SCHEMA_VERSION = "v4";
+const IO_CONCURRENCY = 128;
+const UNCACHED_CHUNK = 512;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
-const PRUNE_THRESHOLD = 100_000;
 const PRUNE_AGE_S = 14 * 86_400;
 
 type Env = Record<string, string | undefined>;
@@ -261,10 +260,10 @@ function computeContextSha(root: string, pinItems: WalkItem[], pinBuffers: (Buff
   const pkgPath = resolve(srcDir, "..", "package.json");
   if (existsSync(pkgPath)) h.update(readFileSync(pkgPath));
   h.update("\0");
-  const tsFiles = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".ts"))
+  const checkerFiles = readdirSync(srcDir)
+    .filter((f) => f.endsWith(".ts") || f === "pin-citations.json")
     .sort();
-  for (const f of tsFiles) {
+  for (const f of checkerFiles) {
     h.update(f);
     h.update("\0");
     h.update(readFileSync(join(srcDir, f)));
@@ -310,10 +309,20 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
     const db = new mod.Database(join(dir, "cache.sqlite"), { create: true });
     db.exec(`
       PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
+      PRAGMA synchronous = OFF;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -4000;
+      PRAGMA cache_size = -64000;
+    `);
+    const userVer = (db.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0;
+    if (userVer < 4) {
+      db.exec(`
+        DROP TABLE IF EXISTS l1_stat;
+        DROP TABLE IF EXISTS l2_record;
+        PRAGMA user_version = 4;
+      `);
+    }
+    db.exec(`
       CREATE TABLE IF NOT EXISTS l1_stat (
         worktree_id TEXT NOT NULL,
         rel_path TEXT NOT NULL,
@@ -327,15 +336,15 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
         PRIMARY KEY (worktree_id, rel_path)
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS l2_record (
-        content_sha BLOB NOT NULL,
+        context_sha BLOB NOT NULL,
         rel_path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        context_sha BLOB NOT NULL,
+        content_sha BLOB NOT NULL,
         parse_error TEXT,
         issues_json TEXT,
         compact_json TEXT,
         last_used_s INTEGER NOT NULL,
-        PRIMARY KEY (content_sha, rel_path, kind, context_sha)
+        PRIMARY KEY (context_sha, rel_path, kind, content_sha)
       ) WITHOUT ROWID;
     `);
     return db;
@@ -373,8 +382,9 @@ export async function loadValidatedRepoAsync(
   root: string,
   policy: Policy,
   issues: Issue[],
-  { env = process.env }: { env?: Env } = {},
+  { env = process.env, onProgress }: { env?: Env; onProgress?: (phase: string) => void } = {},
 ): Promise<ValidatedLoadResult> {
+  const report = (phase: string) => onProgress?.(phase);
   // 1. Discover every file in exact `loadRepo` order (without reading bodies yet; skip findings/*/evidence).
   const items: WalkItem[] = [];
   const addWalk = (dir: string, re: RegExp, kindOf: RecordKind | ((rel: string) => RecordKind | undefined), strict = false) => {
@@ -393,6 +403,7 @@ export async function loadValidatedRepoAsync(
   addWalk("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf);
   addWalk("web/digests", /^DIG-.+\.md$/, nodeKindOf);
   addWalk("web/topics", /^TOP-.+\.md$/, nodeKindOf);
+  addWalk("web/dossiers", /^DOS-.+\.md$/, nodeKindOf);
   addWalk("explainer/modules", /^EXP-.+\.md$/, nodeKindOf);
   addWalk("proofs/registry", /^PRF-.+\.md$/, nodeKindOf);
   addWalk("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf);
@@ -450,8 +461,11 @@ export async function loadValidatedRepoAsync(
   const [coverageStart, coverageEnd] = addWalk("findings/coverage", /^COV-.+\.md$/, "coverage");
   const [peopleStart, peopleEnd] = addWalk("people", /^u\d+\.md$/, "person");
 
+  report(`discovered ${items.length} record files (${pinsEnd - pinsStart} baseline pins)`);
+
   // 2. Read baseline pins first (few files, needed for quote lint, pin citations, and context_sha).
   const pinItems = items.slice(pinsStart, pinsEnd);
+  report(`reading ${pinItems.length} baseline pins`);
   const pinBuffers: (Buffer | undefined)[] = Array.from({ length: pinItems.length });
   const pinData: PinFrontMatter[] = [];
   await runPool(pinItems.length, IO_CONCURRENCY, async (i) => {
@@ -474,6 +488,7 @@ export async function loadValidatedRepoAsync(
   const streamed = streamChecksWhileLoading(pinData, policy);
   const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   const cacheDir = resolveCacheDir(root, env);
+  report(cacheDir ? `opening validation cache at ${cacheDir}` : "loading records without cache");
   const db = cacheDir ? await openCacheDb(cacheDir) : undefined;
   let cacheStats: { l1Hits: number; l2Hits: number; misses: number } | undefined;
 
@@ -499,7 +514,7 @@ export async function loadValidatedRepoAsync(
         ctimeNs: bigint;
       }
 
-      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
+      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE context_sha = ? AND rel_path = ? AND kind = ? AND content_sha = ?");
 
       let l1Hits = 0;
       let l2Hits = 0;
@@ -564,6 +579,7 @@ export async function loadValidatedRepoAsync(
 
       const toRead: number[] = [];
       for (let i = 0; i < items.length; i++) if (!hitMask[i]) toRead.push(i);
+      report(`cache: ${l1Hits} up-to-date file(s), reading and checking ${toRead.length}`);
 
       // Queue DB writes to flush in one transaction.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
@@ -572,6 +588,7 @@ export async function loadValidatedRepoAsync(
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
         const chunkIndices = toRead.slice(offset, offset + UNCACHED_CHUNK);
+        report(`reading and checking records: ${offset}/${toRead.length} changed files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new)`);
         const chunkStats: (StatInfo | undefined)[] = Array.from({ length: chunkIndices.length });
         for (let k = 0; k < chunkIndices.length; k++) {
           const it = items[chunkIndices[k]!]!;
@@ -606,7 +623,7 @@ export async function loadValidatedRepoAsync(
           }
           const contentSha = sha256Bytes(raw);
           const kindStr = it.kind ?? "";
-          const l2 = getL2.get(contentSha, it.rel, kindStr, contextSha) as L2Row | null;
+          const l2 = getL2.get(contextSha, it.rel, kindStr, contentSha) as L2Row | null;
           if (l2) {
             if (it.parentFindingIdx !== undefined || l2.parse_error !== null) pendingRows.set(idx, l2);
             else applyRow(idx, it, l2);
@@ -621,13 +638,13 @@ export async function loadValidatedRepoAsync(
               const issuesJson = serializePrechecked(pre);
               const compactJson = JSON.stringify(rec.data);
               loaded[idx] = rec;
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, null, issuesJson, compactJson, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, null, issuesJson, compactJson, nowS]);
             } catch (e) {
               const msg = (e as Error).message;
               if (it.strict) throw e;
               const stripped = msg.replace(`${it.rel}: `, "");
               pendingRows.set(idx, { parse_error: stripped, issues_json: null, compact_json: null });
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, stripped, null, null, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, stripped, null, null, nowS]);
             }
           }
           const st = chunkStats[k];
@@ -650,6 +667,7 @@ export async function loadValidatedRepoAsync(
         }
       }
 
+      report(`read and checked ${items.length} files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new); writing cache`);
       // Flush writes in one transaction (fail-open on busy/error).
       if (l1Writes.length > 0 || l2Writes.length > 0) {
         try {
@@ -657,14 +675,13 @@ export async function loadValidatedRepoAsync(
             "INSERT OR REPLACE INTO l1_stat (worktree_id, rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           );
           const putL2 = db.query(
-            "INSERT OR REPLACE INTO l2_record (content_sha, rel_path, kind, context_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           );
           db.exec("BEGIN IMMEDIATE");
           for (const w of l1Writes) putL1.run(...w);
           for (const w of l2Writes) putL2.run(...w);
           if (l2Writes.length > 0) {
-            const cnt = (db.query("SELECT COUNT(*) AS n FROM l2_record").get() as { n: number } | null)?.n ?? 0;
-            if (cnt > PRUNE_THRESHOLD) db.query("DELETE FROM l2_record WHERE last_used_s < ?").run(nowS - PRUNE_AGE_S);
+            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
           }
           db.exec("COMMIT");
         } catch {
@@ -677,13 +694,15 @@ export async function loadValidatedRepoAsync(
       if ((e as Error).message?.includes("ADP-")) throw e;
       loaded.fill(undefined);
       issues.length = 0;
-      await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+      report("cache unavailable; loading records uncached");
+      await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
     } finally {
       try { db.close(); } catch { /* ignore */ }
     }
   } else {
-    await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+    await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
   }
+  report("assembling repository records");
 
   // 3. Assemble RepoContent in exact `loadRepo` bucket order.
   const sliceLoaded = <F>(start: number, end: number): RecordFile<F>[] => {
@@ -744,6 +763,7 @@ async function loadUncachedAsync(
   loaded: (RecordFile<unknown> | undefined)[],
   issues: Issue[],
   onRecord: (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void,
+  report: (phase: string) => void = () => {},
 ): Promise<void> {
   const readChunk = async (offset: number): Promise<(string | Error)[]> => {
     const end = Math.min(offset + UNCACHED_CHUNK, items.length);
@@ -759,6 +779,7 @@ async function loadUncachedAsync(
   };
   let nextPromise = items.length > 0 ? readChunk(0) : undefined;
   for (let offset = 0; offset < items.length; offset += UNCACHED_CHUNK) {
+    report(`reading and checking records: ${offset}/${items.length} files`);
     const texts = await nextPromise!;
     const nextOffset = offset + UNCACHED_CHUNK;
     // Overlap I/O for the next chunk with synchronous parsing/validation of the current chunk.

@@ -97,6 +97,8 @@ export interface FindingOutcome {
   escalated?: boolean;
   /** ADR 0035: the automatic designation and whether it set the state (additive). */
   designation?: { verdict: string; severity: Severity | null; effect: string; confirmed: boolean; at: string; applied: boolean; overturned: boolean; advisory: boolean; proof_related: boolean; prover_verified: boolean };
+  /** When state is "refuted" (or withdrawn after refutation), distinguishes non-punitive "trivial" closures from standard refutations. */
+  refutation_kind?: "trivial" | "standard";
 }
 
 export interface DerivedGraveyardEntry {
@@ -125,7 +127,19 @@ export function severityRank(s: Severity): number {
 }
 
 const SUPPORT = new Set(["valid", "valid-narrower"]);
-const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope"]);
+const REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope", "trivial"]);
+
+function refutationKindFromReviews(refutingReviews: CountedReview[]): "trivial" | "standard" {
+  if (refutingReviews.length === 0) return "standard";
+  const counts = new Map<string, number>();
+  for (const r of refutingReviews) counts.set(r.verdict, (counts.get(r.verdict) ?? 0) + 1);
+  const trivialCount = counts.get("trivial") ?? 0;
+  let maxOther = 0;
+  for (const [verdict, count] of counts) {
+    if (verdict !== "trivial" && count > maxOther) maxOther = count;
+  }
+  return trivialCount > 0 && trivialCount > maxOther ? "trivial" : "standard";
+}
 const tierAtLeast = (t: Tier, min: string) => (TIER_RANK[t] ?? 0) >= (TIER_RANK[min] ?? 99);
 
 const byCreated = <T extends { data: { created?: string; id?: string } }>(a: T, b: T) =>
@@ -322,6 +336,7 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
   const t = tally(reviews);
   let decided = evaluateRound(f.id, f.claimed_severity, round, reviews, ctx);
   let decidedBy: string | undefined;
+  let refutationReviews: CountedReview[] = t.R;
 
   if (lastRoundDecision >= 0 && t.total === 0) {
     const dec = decisions[lastRoundDecision];
@@ -377,6 +392,7 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     let applied = false;
     if (reviewsDecided) {
       decided = byReviews;
+      refutationReviews = inWindow.filter((r) => r.counted && REFUTE.has(r.verdict));
     } else if (dstate) {
       decided = {
         state: dstate,
@@ -424,7 +440,9 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     const desAt = String(des?.at ?? "");
     const priorDesignation = Boolean(des && designationInfo?.applied && terminal.includes(decided.state) && desAt && isBefore(desAt));
     if (!terminal.includes(prior.state) && !priorDecision && !priorDesignation) {
-      withdrawnAfterRefutation = before.some((r) => r.counted && REFUTE.has(r.verdict));
+      const beforeRefuting = before.filter((r) => r.counted && REFUTE.has(r.verdict));
+      withdrawnAfterRefutation = beforeRefuting.length > 0;
+      if (withdrawnAfterRefutation) refutationReviews = beforeRefuting;
       decided = { state: "withdrawn", explanation: `withdrawn by the finder on ${at}${withdrawnAfterRefutation ? " after a refuting review was submitted" : ""}` };
       decidedBy = undefined;
     }
@@ -442,6 +460,18 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
   const dup: Record<string, number> = {};
   for (const [k, v] of t.D) dup[k] = v.length;
   const narrower = t.S.filter((r) => r.verdict === "valid-narrower").length;
+  let refutationKind: "trivial" | "standard" | undefined;
+  if (decided.state === "refuted") {
+    if (designationInfo?.applied && !decidedBy) {
+      refutationKind = designationInfo.verdict === "trivial" ? "trivial" : "standard";
+    } else if (decidedBy && refutationReviews.length === 0 && des?.verdict === "trivial") {
+      refutationKind = "trivial";
+    } else {
+      refutationKind = refutationKindFromReviews(refutationReviews);
+    }
+  } else if (decided.state === "withdrawn" && withdrawnAfterRefutation) {
+    refutationKind = refutationKindFromReviews(refutationReviews);
+  }
   return {
     id: f.id,
     state: decided.state,
@@ -463,6 +493,7 @@ export function deriveFinding(bundle: FindingBundle, ctx: DeriveContext): Findin
     withdrawn_after_refutation: withdrawnAfterRefutation,
     escalated: decided.escalated,
     ...(designationInfo ? { designation: designationInfo } : {}),
+    ...(refutationKind ? { refutation_kind: refutationKind } : {}),
   };
 }
 
@@ -535,34 +566,56 @@ export function deriveNodeStatus(
   supersededBy: string[] = [],
   decisions: RecordFile<DecisionFrontMatter>[] = [],
 ): NodeStatus {
-  if (node.data.deprecated || supersededBy.length > 0 || isAmnestyPromotedGraveyard(node)) return "deprecated";
-  const dec = nodeDecisionOutcome(String(node.data.id), decisions);
-  if (dec) return dec.status;
-  const autoNull = isAutoAcceptedNullResult(node, ctx);
+  return deriveNodeAssessment(node, reviews, ctx, supersededBy, decisions).status;
+}
+
+export interface NodeAssessment {
+  status: NodeStatus;
+  basis: "maintainer" | "designation" | "reviews" | "merge" | "none";
+  counted_reviews: number;
+  disputed: boolean;
+}
+
+/** Preserve how status was reached. A null result merged without review is an author report. */
+export function deriveNodeAssessment(
+  node: RecordFile<CommonFrontMatter>,
+  reviews: RecordFile<ReviewFrontMatter>[],
+  ctx: DeriveContext,
+  supersededBy: string[] = [],
+  decisions: RecordFile<DecisionFrontMatter>[] = [],
+): NodeAssessment {
   const mine = reviews.filter((r) => r.data.subject === node.data.id);
+  const round = mine.length ? Math.max(...mine.map((r) => r.data.review_round ?? 1)) : 1;
+  const t = mine.length ? tally(classifyReviews(node.data.id, node.data.authors ?? [], mine, round, ctx)) : undefined;
+  const disputed = !!t && (t.R.length > 0 || t.counted.some((r) => r.verdict === "duplicate-of"));
+  const result = (status: NodeStatus, basis: NodeAssessment["basis"]): NodeAssessment =>
+    ({ status, basis, counted_reviews: t?.total ?? 0, disputed });
+  if (node.data.deprecated || supersededBy.length > 0 || isAmnestyPromotedGraveyard(node)) return result("deprecated", "none");
+  const dec = nodeDecisionOutcome(String(node.data.id), decisions);
+  if (dec) return result(dec.status, "maintainer");
+  const autoNull = isAutoAcceptedNullResult(node, ctx);
   const des = ctx.designation?.(String(node.data.id));
-  if (mine.length === 0 && !des) return autoNull ? "accepted" : "draft";
-  if (mine.length === 0 && des) return designationNodeStatus(des) ?? (autoNull ? "accepted" : "draft");
-  const round = Math.max(...mine.map((r) => r.data.review_round ?? 1));
-  const t = tally(classifyReviews(node.data.id, node.data.authors ?? [], mine, round, ctx));
+  const dn = des ? designationNodeStatus(des) : null;
+  if (!t) {
+    if (dn) return result(dn, "designation");
+    return autoNull ? result("accepted", "merge") : result("draft", "none");
+  }
   const need = ctx.policy.quorum.curated_node;
   const accepted = t.S.length >= need.accept_supporting && (node.data.type !== "explainer" || Number(ctx.policy.quorum.deliverables.explainer_badge_approvals ?? 1) === 0 || t.S.some((r) => r.human_badge));
   const rejected = t.R.length >= need.reject_refuting;
   // ADR 0035: the designation counts as the accepting or rejecting review; counted reviews that reach the other
   // threshold within the appeal window overturn it.
-  const dn = des ? designationNodeStatus(des) : null;
   if (des && dn && !accepted && !rejected) {
     const windowEnd = new Date(Date.parse(des.at) + Number(ctx.policy.quorum.appeal_window_days ?? 14) * DAY_MS).toISOString().slice(0, 10);
     const inWin = tally(classifyReviews(node.data.id, node.data.authors ?? [], mine.filter((r) => String(r.data.created ?? "").slice(0, 10) <= windowEnd), round, ctx));
-    if (dn === "accepted" && inWin.R.length >= need.reject_refuting) return "rejected";
-    if (dn === "rejected" && inWin.S.length >= need.accept_supporting) return "accepted";
-    return dn;
+    if (dn === "accepted" && inWin.R.length >= need.reject_refuting) return result("rejected", "reviews");
+    if (dn === "rejected" && inWin.S.length >= need.accept_supporting) return result("accepted", "reviews");
+    return result(dn, "designation");
   }
-  if (rejected && !accepted) return "rejected";
-  if (accepted && !rejected) return "accepted";
-  const disputed = t.R.length > 0 || t.counted.some((r) => r.verdict === "duplicate-of");
-  if (autoNull && !rejected && !disputed && dn !== "rejected") return "accepted";
-  return "draft"; // ADR-1002: both thresholds met → stays draft for a maintainer decision.
+  if (rejected && !accepted) return result("rejected", "reviews");
+  if (accepted && !rejected) return result("accepted", "reviews");
+  if (autoNull && !rejected && !disputed && dn !== "rejected") return result("accepted", "merge");
+  return result("draft", "none"); // Both thresholds met → stays draft for a maintainer decision.
 }
 
 /**
@@ -629,7 +682,7 @@ function designationNodeStatus(d: Designation): NodeStatus | null {
   if (designationAdvisory(d)) return null;
   if (designationRequiresConfirmation(d) && !d.confirmed) return null;
   if (d.verdict === "valid") return "accepted";
-  if (d.verdict === "invalid" || d.verdict === "out-of-scope" || d.verdict === "duplicate") return "rejected";
+  if (d.verdict === "invalid" || d.verdict === "out-of-scope" || d.verdict === "duplicate" || d.verdict === "trivial") return "rejected";
   return null;
 }
 
@@ -796,10 +849,7 @@ export function supersessions(repo: RepoContent, ctx?: DeriveContext): Map<strin
   return m;
 }
 
-/** Run the whole rule over a repo: every finding outcome, node status and graveyard entry (REQ-5101). */
-export function deriveAll(repo: RepoContent, ctx: DeriveContext, releasedLeases: ReleasedLease[] = []): DerivedAll {
-  const findings = repo.findings.map((b) => deriveFinding(b, ctx));
-  const sup = supersessions(repo, ctx);
+export function indexNodeRecords(repo: Pick<RepoContent, "reviews" | "decisions">) {
   const reviewsBySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
   for (const r of repo.reviews) {
     const list = reviewsBySubject.get(r.data.subject);
@@ -812,6 +862,14 @@ export function deriveAll(repo: RepoContent, ctx: DeriveContext, releasedLeases:
     if (list) list.push(d);
     else decisionsBySubject.set(d.data.subject, [d]);
   }
+  return { reviewsBySubject, decisionsBySubject };
+}
+
+/** Run the whole rule over a repo: every finding outcome, node status and graveyard entry (REQ-5101). */
+export function deriveAll(repo: RepoContent, ctx: DeriveContext, releasedLeases: ReleasedLease[] = []): DerivedAll {
+  const findings = repo.findings.map((b) => deriveFinding(b, ctx));
+  const sup = supersessions(repo, ctx);
+  const { reviewsBySubject, decisionsBySubject } = indexNodeRecords(repo);
   const nodes: Record<string, NodeStatus> = {};
   for (const n of [...repo.nodes, ...repo.graveyard] as RecordFile<CommonFrontMatter>[]) {
     const id = n.data.id;

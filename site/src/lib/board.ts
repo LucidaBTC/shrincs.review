@@ -43,7 +43,7 @@ export interface BoardColumn<T> {
 /** One column per task state, in protocol order. A state with no tasks comes back with total 0 (the board prints a stub). */
 /**
  * The ledger event of one finished re-check in Schnitzel's graveyard cross-check mission, the misalignment hunt
- * (api/src/graveyard-mission.ts): one merged graveyard record re-read for a problem it missed, 25 centipoints. A record
+ * (rust-api/src/graveyard_mission.rs): one merged graveyard record re-read for a problem it missed, 25 centipoints. A record
  * it flags becomes a MIS- record with a five-slot "MISALIGNMENT cross-check" task, which is a board task like any other.
  */
 export const CROSS_CHECK_EVENT = "graveyard-mission-check";
@@ -67,7 +67,7 @@ export function boardColumns<T extends Pick<TaskRow, "state">>(rows: readonly T[
   });
 }
 
-/** The task API's value for a task without a slot limit (api/src/tasks.ts, UNBOUNDED). */
+/** The task API's value for a task without a slot limit (rust-api/src/tasks.rs, UNBOUNDED). */
 const NO_LIMIT = 0;
 
 export interface BoardTotals {
@@ -109,6 +109,11 @@ export function totalsText(t: BoardTotals): string {
 export function slotText(t: Pick<TaskRow, "slots" | "active" | "fulfilled">): string {
   const done = t.fulfilled > 0 ? `, ${num(t.fulfilled)} fulfilled` : "";
   return t.slots === NO_LIMIT ? `${num(t.active)} leased${done}, no slot limit` : `${num(t.active)} of ${plural(t.slots, "slot")} leased${done}`;
+}
+
+/** Link to a task's record page only when its repo node page exists; synthetic API-only tasks have no page. */
+export function taskRecordHref(id: string, knownTaskIds: { has(id: string): boolean }): string | null {
+  return knownTaskIds.has(id) ? `/node/${encodeURIComponent(id)}/` : null;
 }
 
 /**
