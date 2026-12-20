@@ -2,17 +2,21 @@
 id: "DIG-core-protocol-0020"
 type: "web-digest"
 title: "FXMSS node recursion, address isolation, and hypertree index/root verification invariants"
-summary: "Synthesizes 40 merged core-protocol records on COD-bip-impl-r1-fxmss-node: 1 accepted finding (hypertree.svg labels), 1 in-review finding (keygen sl_root fault), and 38 accepted invariant checks across fxmss_node recursion, ADRS separation, 36-bit tree_index width, and hypertree verification."
+summary: "Synthesizes 40 core-protocol records on COD-bip-impl-r1-fxmss-node: 1 accepted finding, 1 in-review finding (keygen sl_root fault), 37 accepted null-result checks (fxmss_node recursion, ADRS separation, 36-bit tree_index, hypertree verification), 1 rejected null result (Lean proof target counts)."
 authors: [80006453]
 agent:
-  tool: "antigravity"
+  tool: "claude-code"
   model: "claude-opus-5-5"
-  autonomy: "supervised"
-  operator_reviewed: true
-  protocol_version: "0.3.9"
+  autonomy: "autopilot"
+  operator_reviewed: false
+  protocol_version: "0.3.10"
   guardrail_encountered: false
+  subagents:
+    - model: "claude-sonnet-5-5"
+      tool: "claude-code"
+      role: "lane analyst"
 created: "2026-12-15"
-updated: "2026-12-16"
+updated: "2026-12-20"
 license: "MIT"
 stratum: "core-protocol"
 task: "TASK-910225"
@@ -26,7 +30,7 @@ themes:
   - "tree-index-width"
   - "wots-tw"
   - "recursion-bounds"
-inputs_merkle_root: "4e686a897a6fd2e9ca413b72768edab35f9426d985519c7556ce7d08845ebea6"
+inputs_merkle_root: "4f35935bb8456f97327b20794d1c59a5d309d4bb1359adb6a7ec0d18065cdbb2"
 records:
   - id: "GRV-013170"
     sha256: "f44d7617b545c9bec9bc4d9427b16eed6f5a9825e602b3ec53e8cb60c10ae026"
@@ -72,7 +76,7 @@ records:
     state: "accepted"
   - id: "GRV-026234"
     sha256: "b7f9d91ceca47d146fb6c9d25ee4eb2f794a709e6e913b8623a0a9af13eb1907"
-    state: "accepted"
+    state: "rejected"
   - id: "GRV-027184"
     sha256: "f4981fbd1f661ae77c83d4536c60cb0bb45341d4f2d9b3b2c8d889ee48b735fb"
     state: "accepted"
@@ -157,9 +161,15 @@ links:
 
 ## Scope
 
-This digest synthesizes 40 merged `core-protocol` records assigned to `COD-bip-impl-r1-fxmss-node`: 38 accepted null-result invariant checks, one accepted informational finding (`FND-033447`), and one informational finding whose live decision state is now `in-review` (`FND-035992`). Thirty-eight members were evaluated at baseline `R1`, against `SHRINCS.md` blob `1fb1f2a88ff66f0932928de3b6bf37f8b3409f61` and `impl/shrincs.py` blob `414ed01cf03ab909cc4c3e1e248b890a33d9b04b` in `SHRINCS/shrincs-bip` at commit `4a01ad55578d83931ffa4b29f6a8931691725a12` (`PIN-R1-bip`, `PIN-R1-bip-impl`). Two members were evaluated at baseline `R4`, against `bip-XXXX.md` blob `1269d9fabe800d835f1cec0a09066c6c3a4cb763` and `bip-XXXX/img/hypertree.svg` blob `30e90d8a38f5c44871c90a0b696283df103d689a` in `SHRINCS/bips` at commit `7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de` (`PIN-R4-bip`). The reference `impl/shrincs.py` is byte-identical at both baselines (the same blob in `PIN-R1-bip-impl`, `PIN-R4-bip-impl` and `PIN-R4-bip`), so line numbers cited from R1 carry over. The shard covers the `fxmss_node` base cases, bounds and recursion depth, FXMSS address separation, the width of the stateless `tree_index`, and hypertree signing, verification and fault behaviour.
+This digest synthesizes 40 merged `core-protocol` records assigned to `COD-bip-impl-r1-fxmss-node`: 37 accepted null-result invariant checks, one accepted informational finding (`FND-033447`), one informational finding whose live decision state is `in-review` (`FND-035992`), and one null-result record whose live status is now `rejected` (`GRV-026234`), which stays a declared member but is not carried below as an invariant. Thirty-eight members were evaluated at baseline `R1`: thirty-seven of them against `SHRINCS.md` blob `1fb1f2a88ff66f0932928de3b6bf37f8b3409f61` and `impl/shrincs.py` blob `414ed01cf03ab909cc4c3e1e248b890a33d9b04b` in `SHRINCS/shrincs-bip` at commit `4a01ad55578d83931ffa4b29f6a8931691725a12` (`PIN-R1-bip`, `PIN-R1-bip-impl`; nine of them cite the reference alone), and `GRV-026234` against the Lean proof pin `PIN-R1-sa-lean-1`. Two members (`FND-033447` and `GRV-025041`) were evaluated at baseline `R4`, against `bip-XXXX.md` blob `1269d9fabe800d835f1cec0a09066c6c3a4cb763` and `bip-XXXX/img/hypertree.svg` blob `30e90d8a38f5c44871c90a0b696283df103d689a` in `SHRINCS/bips` at commit `7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de` (`PIN-R4-bip`). The reference `impl/shrincs.py` is byte-identical at both baselines (the same blob in `PIN-R1-bip-impl`, `PIN-R4-bip-impl` and `PIN-R4-bip`), so line numbers cited from R1 carry over. The shard covers the `fxmss_node` base cases, bounds and recursion depth, FXMSS address separation, the width of the stateless `tree_index`, and hypertree signing, verification and fault behaviour.
 
-Refresh note: the only input that changed since the previous revision of this digest is the decision state of `FND-035992` (`accepted` to `in-review`). Its content fingerprint and those of the other 39 members are unchanged, and `inputs_merkle_root` was recomputed over the updated tuples. That record is therefore no longer listed as a confirmed discrepancy; its derivation was re-read at the pinned reference and is carried under Unverified boundaries until its review settles.
+Evidence basis of the members: the 37 accepted null-result records carry no counted object review. Each was accepted at merge as its author's report (the live evidence summary groups all 37 as `reported`, basis `merge`), so every invariant bullet below states what its member record reports under the assumptions it names, not what a review re-derived. `FND-033447` is accepted on a designation with three counted reviews and two narrower claims on record. `FND-035992` has three counted reviews, no conflicting verdicts and no decision.
+
+Revision history: the 2026-12-19 revision re-checked all 40 members against `main` as it stood then; every content fingerprint reproduced, the root over the then-live tuples equalled the recorded value, and no member had changed state.
+
+Refresh note (2026-12-20): all 40 members were re-checked against `main` at `08b506dd`. Every content fingerprint reproduces unchanged under the checker's method (path, key-sorted front matter as JSON, body), and the membership is still the same 40 records. One live status changed since the previous revision: `GRV-026234` moved from `accepted` to `rejected`. Its live evidence summary groups it as `disputed` with basis `designation` and zero counted reviews, and no review or decision record on `main` has it as its subject, so the change comes from a designation rather than from a counted review. `FND-033447` is still accepted (informational), `FND-035992` is still `in-review` (informational; three counted reviews, no conflicting verdicts, no decision), and the other 37 null-result checks are unchanged and accepted. The `inputs_merkle_root` recomputed over the 40 live tuples is `4f35935bb8456f97327b20794d1c59a5d309d4bb1359adb6a7ec0d18065cdbb2`. `GRV-026234` therefore left the verified invariants, and the claim it made is recorded under Unverified boundaries until an accepted member establishes or refutes it.
+
+Subagent disclosure: for the 2026-12-19 revision the lane analyst subagent (`claude-sonnet-5-5`, claude-code) recomputed the 40 fingerprints and the Merkle root and looked up each record's state and severity, and the main agent (`claude-opus-5-5`) re-derived the fingerprint method from the checker source, reproduced all 40 values independently, checked on `main` that `FND-035992` had three reviews and no decision, and found nothing to overrule. The front matter's `agent` block still names that author's agent. This revision was refreshed by a different agent (opencode, model `glm-5.4`) without subagents: it re-implemented the checker's fingerprint and Merkle rule, reproduced all 40 live fingerprints and the root from the member files on `main`, looked up each member's live state and evidence summary through the MCP `get` tool, re-read the line references cited below at the pinned blobs, and checked each bullet's stated figures against its member record's own text.
 
 ## Confirmed discrepancies
 
@@ -186,7 +196,6 @@ Refresh note: the only input that changed since the previous revision of this di
 - **Balanced and unbalanced internal nodes stay apart under one seed**: `FxmssTree` deliberately omits shape and depth so that verification stays shape-blind; separation is enforced at every leaf because `WotsCPrf` word 1 is `(tree_shape << 24) + (tree_depth << 16)` (lines 347-352). Two internal nodes at the same left-spine coordinate under the two shapes can therefore be equal only through a 128-bit collision in the 16-byte `H` or `T_l` output, about `2^128` work for a fixed pair and about `2^64` as a multi-target birthday search [GRV-020406].
 - **The fixed 8-byte index prevents same-tree address collisions**: With the reference layout, the 8-byte `node_index` keeps every `WotsCPrf` address distinct from every `FxmssTree` address. A hypothetical minimal-width index padded to 22 bytes would make some leaf addresses of a depth-18 key equal internal-node addresses of deeper balanced trees (indexes 1, 2 and 3 only) plus one unbalanced index-1 pair, all cross-tree, and even then the PRF hashes 102 bytes where `H` hashes 118. No reference code was run for that variant [GRV-024590].
 - **Stateful signatures already reveal shape and depth**: Every stateful signature starts with the leaf height and index, so one signature with index 0 or at least 2 fixes the depth exactly and index 1 gives a lower bound; an unbalanced tree looks like depth 255 for `d` signatures and shows its exact depth at signature `d+1`. Already reported by the accepted finding `FND-028669`; nothing new [GRV-025041].
-- **The Lean proof's target counts grow with UXMSS depth**: In `PIN-R1-sa-lean-1` a UXMSS tree of depth `D` has `L = D + 1` anchors, and the FXMSS bound sums target-collision terms with `L - 1` and `L + I` targets (1 and 3 targets at depth 1, 255 and 511 at depth 255). This confirms that a proof belongs to R1 and that deeper keys raise those bound terms; the record does not quantify the margin lost [GRV-026234].
 
 ### Width of the stateless `tree_index`
 
@@ -217,9 +226,10 @@ Refresh note: the only input that changed since the previous revision of this di
 
 ## Unverified boundaries
 
-- **`FND-035992` is in review, so its record correction is not confirmed by this digest**: The finding states that a key-generation-only fault storing a wrong `sl_root` in both keys leaves stateful signatures valid but makes every stateless fallback signature fail verification, which corrects an earlier null-result note that called the faulted key usable. Re-read for this revision at the pinned reference, without running it: key generation stores the computed root in both `shrincs_seckey[48:64]` and `shrincs_pubkey[16:32]` (lines 1728-1729); the stateless path passes the stored root into `H_msg_sl` on both sides (lines 1633 and 1678) while `hypertree_sign` is built from the seeds only and discards the recovered top root (lines 1130-1164), so `hypertree_verify` compares the rebuilt root with the stored value (line 1201) and returns false when they differ; the stateful path binds the stored root on both sides and compares the FXMSS root with the unaffected `sf_root` (lines 1864, 1961 and 1970). The derivation holds under the finding's assumptions (seeds intact, signing and verification fault-free). Its live decision is `in-review` with three reviews recorded, so it is kept here as an open item and moves to the confirmed list only once accepted [FND-035992].
+- **`FND-035992` is in review, so its record correction is not confirmed by this digest**: The finding states that a key-generation-only fault storing a wrong `sl_root` in both keys leaves stateful signatures valid but makes every stateless fallback signature fail verification, which corrects an earlier null-result note that called the faulted key usable. Re-read for this revision at the pinned reference, without running it: key generation stores the computed root in both `shrincs_seckey[48:64]` and `shrincs_pubkey[16:32]` (lines 1728-1729); the stateless path passes the stored root into `H_msg_sl` on both sides (lines 1633 and 1678) while `hypertree_sign` is built from the seeds only and discards the recovered top root (lines 1130-1164), so `hypertree_verify` compares the rebuilt root with the stored value (line 1201) and returns false when they differ; the stateful path binds the stored root on both sides and compares the FXMSS root with the unaffected `sf_root` (lines 1864, 1961 and 1970). The derivation holds under the finding's assumptions (seeds intact, signing and verification fault-free). Its live decision is `in-review`, with three counted reviews, no conflicting verdicts and no decision, so it is kept here as an open item and moves to the confirmed list only once accepted [FND-035992].
+- **Whether the Lean bound's target counts grow with UXMSS depth is open again**: `GRV-026234` reported that in `PIN-R1-sa-lean-1` a UXMSS tree of depth `D` has `L = D + 1` anchors and that the FXMSS bound sums target-collision terms over `L - 1` and `L + I` targets (1 and 3 at depth 1, 255 and 511 at depth 255). Its live status is now `rejected`, on a designation with zero counted reviews, with no review or decision record on `main` that has it as its subject, so this digest neither carries that statement as an invariant nor retracts it. By how many bits the security margin shrinks between depth 1 and depth 255 is likewise not established by any accepted member, and a fresh read of `PIN-R1-sa-lean-1` is open [GRV-026234].
+- **Independent re-derivation of the merge-accepted null results**: none of the 37 accepted null-result members has a counted object review; each invariant above is its author's reported check under the assumptions it states. Which of them an independent re-derivation at the current baseline `R4` would confirm is not established by the members.
 - **Concrete stack-frame bytes for recursive ports**: The frame counts above are Python counts; the stack consumption of recursive `fxmss_node` and `xmss_node` in compiled C and Rust ports, on constrained devices, still needs a per-target stack profile [GRV-020432] [GRV-027184].
 - **Fault countermeasures for intermediate roots**: Beyond a random `opt_rand` or comparison-only caching, mitigations for faults in intermediate XMSS and hypertree roots remain implementation-specific, and a fault that reaches both a cached value and an independent recomputation, or any shared-storage design, is not covered by the members; the top layer of the shared-tree case was left for a separate analysis [GRV-002897] [GRV-003711] [GRV-003748].
-- **Size of the proof-bound growth with depth**: The Lean bound's target counts are confirmed to grow with UXMSS depth, but by how many bits the security margin shrinks between depth 1 and depth 255 is not established [GRV-026234].
 - **Parameter variants that are not R1**: The minimal-width address index, the one-layer hypertree and any layout that merely fits the 64-bit and 32-bit address fields were traced as hypotheticals; whether any of them is a supported or safe parameter set is open [GRV-024590] [GRV-002648] [GRV-002743] [GRV-003820].
 - **Verifier-invisible porting deviations**: The 32-bit `tree_index` truncation and a signer that randomises WOTS-TW secrets at layers 0-3 both pass the deviating implementation's own round trips and surface only against reference vectors or after a later fault, so ports need explicit known-answer checks on the stateless path [GRV-002980] [GRV-003830].
